@@ -112,6 +112,23 @@ pub unsafe extern "C" fn wiqa_call(op: u32, ptr: *const u8, len: u32) -> u64 {
     (out_ptr << 32) | out_len
 }
 
+/// Native hosts (a DLL/.so loaded with ctypes or FFI): pointers are 64-bit there, so the result
+/// pointer is returned whole and its length written to `out_len`. Free it with `wiqa_free`.
+///
+/// # Safety
+/// `ptr..ptr+len` must be a live buffer from `wiqa_alloc`; `out_len` must point to a writable u32.
+#[no_mangle]
+pub unsafe extern "C" fn wiqa_call_native(op: u32, ptr: *const u8, len: u32, out_len: *mut u32) -> *mut u8 {
+    let input = if ptr.is_null() { &[][..] } else { std::slice::from_raw_parts(ptr, len as usize) };
+    let owned = decode_args(input);
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let out = dispatch(op, &args).into_bytes();
+    if !out_len.is_null() {
+        *out_len = out.len() as u32;
+    }
+    leak(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +137,21 @@ mod tests {
         let mut b = Vec::new();
         for a in args { b.extend((a.len() as u32).to_le_bytes()); b.extend(a.as_bytes()); }
         b
+    }
+
+    #[test]
+    fn native_call_returns_the_whole_pointer_and_length() {
+        let input = enc(&["SELECT * FROM t WHERE a = 'x' OR 1=1", "sqlite", "x' OR 1=1"]);
+        let mut out_len = 0u32;
+        unsafe {
+            let ptr = wiqa_alloc(input.len() as u32);
+            std::ptr::copy_nonoverlapping(input.as_ptr(), ptr, input.len());
+            let out = wiqa_call_native(OP_SQL, ptr, input.len() as u32, &mut out_len);
+            wiqa_free(ptr, input.len() as u32);
+            let text = std::str::from_utf8(std::slice::from_raw_parts(out, out_len as usize)).unwrap().to_owned();
+            wiqa_free(out, out_len);
+            assert!(text.starts_with("sql-injection	"), "{text}");
+        }
     }
 
     #[test]
