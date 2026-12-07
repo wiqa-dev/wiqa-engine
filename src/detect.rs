@@ -3,8 +3,6 @@
 use crate::decode::{html_unescape, unquote};
 use crate::finding::is_word_char;
 
-pub const MAX_REGEX_SCAN_LEN: usize = 2_000;
-pub const MAX_XSS_SCAN_LEN: usize = 20_000;
 
 /// At `i`: + or * or {n,m}. Returns the length matched.
 fn quantifier(c: &[char], i: usize) -> Option<usize> {
@@ -28,7 +26,7 @@ fn skip_ws(c: &[char], mut i: usize) -> usize {
 
 /// (a+)+, (\w*)*, (.+){2,}, (a|aa)+, ((ab)*)+ : catastrophic backtracking shapes.
 pub fn regex_risk(value: &str) -> bool {
-    if value.len() > MAX_REGEX_SCAN_LEN || !value.contains('(') {
+    if !value.contains('(') {
         return false;
     }
     let c: Vec<char> = value.chars().collect();
@@ -75,9 +73,12 @@ fn active_tag(c: &[char], lt: usize) -> bool {
     })
 }
 
-fn event_handler(c: &[char], lt: usize) -> bool {
+/// `clean_until`: an earlier tag already scanned up to there and found no handler, so this one,
+/// which ends at the same `>`, does not scan it again (keeps "<<<<..." without a ">" linear).
+fn event_handler(c: &[char], lt: usize, clean_until: &mut usize) -> bool {
     let i = skip_ws(c, lt + 1);
     if !c.get(i).map_or(false, |ch| ch.is_ascii_lowercase()) { return false; }
+    if i + 1 < *clean_until { return false; }
     let mut j = i + 1;
     while j < c.len() && c[j] != '>' {
         if (c[j].is_whitespace() || "/\"'".contains(c[j])) && c.get(j + 1) == Some(&'o') && c.get(j + 2) == Some(&'n') {
@@ -87,6 +88,7 @@ fn event_handler(c: &[char], lt: usize) -> bool {
         }
         j += 1;
     }
+    *clean_until = j;
     false
 }
 
@@ -125,12 +127,13 @@ fn data_html(c: &[char]) -> bool {
 /// Markup that would run script if rendered: <script>, <img onerror=...>, javascript: URLs, data:text/html.
 /// Plain "<", "<3", "a < b" and HTML that cannot run script pass.
 pub fn xss_risk(value: &str) -> bool {
-    if value.len() > MAX_XSS_SCAN_LEN || !value.contains(['<', ':', '&', '%']) {
+    if !value.contains(['<', ':', '&', '%']) {
         return false;
     }
     let decoded = if value.contains(['&', '%']) { html_unescape(&unquote(value)) } else { value.to_string() };
     let c: Vec<char> = decoded.to_lowercase().chars().collect();
-    (0..c.len()).any(|i| c[i] == '<' && (active_tag(&c, i) || event_handler(&c, i))) || script_url(&c) || data_html(&c)
+    let mut clean_until = 0;
+    (0..c.len()).any(|i| c[i] == '<' && (active_tag(&c, i) || event_handler(&c, i, &mut clean_until))) || script_url(&c) || data_html(&c)
 }
 
 #[cfg(test)]

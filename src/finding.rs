@@ -22,21 +22,33 @@ pub fn count(haystack: &str, needle: &str) -> usize {
 }
 
 /// Every start index of `needle` in `haystack`, overlapping, like repeated str.find(needle, i + 1).
-pub fn find_all(haystack: &str, needle: &str, limit: usize) -> Vec<usize> {
+/// Byte matches of valid UTF-8 always start on a character boundary, so byte search gives the same answer.
+pub fn find_all(haystack: &str, needle: &str) -> Vec<usize> {
+    overlapping(haystack.as_bytes(), needle.as_bytes())
+}
+
+/// Every start of `needle` in `hay`, overlapping, in linear time (Knuth-Morris-Pratt), so a long
+/// repetitive input cannot make the check slow.
+pub fn overlapping<T: PartialEq>(hay: &[T], needle: &[T]) -> Vec<usize> {
     let mut out = Vec::new();
-    if needle.is_empty() {
+    let m = needle.len();
+    if m == 0 || hay.len() < m {
         return out;
     }
-    let mut from = 0;
-    while from <= haystack.len() && out.len() < limit {
-        match haystack[from..].find(needle) {
-            Some(i) => {
-                let at = from + i;
-                out.push(at);
-                // advance by one character, not one byte
-                from = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
-            }
-            None => break,
+    let mut fail = vec![0usize; m];
+    let mut k = 0;
+    for i in 1..m {
+        while k > 0 && needle[i] != needle[k] { k = fail[k - 1]; }
+        if needle[i] == needle[k] { k += 1; }
+        fail[i] = k;
+    }
+    k = 0;
+    for (i, item) in hay.iter().enumerate() {
+        while k > 0 && *item != needle[k] { k = fail[k - 1]; }
+        if *item == needle[k] { k += 1; }
+        if k == m {
+            out.push(i + 1 - m);
+            k = fail[k - 1];
         }
     }
     out

@@ -2,13 +2,12 @@
 //! Fires only when a value the user sent appears in the command and is not fully quoted: a shell
 //! metacharacter the shell would act on, a quote that ends the quoting, or an option the user slipped in.
 
-use crate::finding::{count, Finding};
+use crate::finding::{count, overlapping, Finding};
 
 const POSIX_META: &str = ";|&`$()<>\n\r";
 const WINDOWS_META: &str = "&|<>^\n\r%";
 const POSIX_OPERATORS: &str = ";|&()<>\n\r";
 const WINDOWS_OPERATORS: &str = "&|<>\n\r";
-pub const MAX_COMMAND_LEN: usize = 20_000;
 
 /// One shell word: each character and whether $ ` (or %) would still expand on it.
 type Word = Vec<(char, bool)>;
@@ -107,13 +106,16 @@ fn safe_occurrences(words: &[Word], user: &str, windows: bool) -> usize {
     let mut total = 0;
     for word in words {
         if needle.is_empty() || word.len() < needle.len() { continue; }
-        for start in 0..=(word.len() - needle.len()) {
-            let span = &word[start..start + needle.len()];
-            if span.iter().map(|p| p.0).eq(needle.iter().copied())
-                && !span.iter().any(|&(ch, expandable)| expandable && active.contains(ch)) {
-                total += 1;
-            }
+        let chars: Vec<char> = word.iter().map(|p| p.0).collect();
+        // live[i] = how many characters before i the shell would expand; a match is safe when none fall in it
+        let mut live = Vec::with_capacity(word.len() + 1);
+        live.push(0usize);
+        for &(ch, expandable) in word.iter() {
+            live.push(live[live.len() - 1] + usize::from(expandable && active.contains(ch)));
         }
+        total += overlapping(&chars, &needle).into_iter()
+            .filter(|&start| live[start + needle.len()] == live[start])
+            .count();
     }
     total
 }
@@ -160,7 +162,6 @@ fn describe(user: &str) -> &'static str {
 
 /// A command line run through a shell (sh -c, or cmd.exe when `windows`).
 pub fn check_shell(command: &str, users: &[&str], windows: bool) -> Option<Finding> {
-    if command.len() > MAX_COMMAND_LEN { return None; }
     let mut words: Option<Vec<Word>> = None;
     for user in users {
         if user.is_empty() || !(has_meta(user, windows) || !option_words(user).is_empty()) { continue; }

@@ -5,8 +5,6 @@
 
 use crate::finding::{count, find_all, is_word_char, Finding};
 
-pub const MAX_STATEMENT_LEN: usize = 200_000;
-const MAX_OCCURRENCES: usize = 20;
 const KEYWORDS: &[&str] = &[
     "or", "and", "not", "union", "select", "insert", "update", "delete", "drop", "exec", "execute", "sleep",
     "benchmark", "waitfor", "having", "order", "group", "limit", "offset", "like", "null", "into", "from", "where",
@@ -137,7 +135,9 @@ fn param_len(chars: &[(usize, char)], i: usize) -> Option<usize> {
 }
 
 fn benign(tokens: &[Token], start: usize, end: usize) -> bool {
-    let mut overlapping = tokens.iter().filter(|t| t.start < end && t.end > start && t.kind != Kind::Ws);
+    // tokens are in order and back to back: jump to the first one that reaches past `start`
+    let first = tokens.partition_point(|t| t.end <= start);
+    let mut overlapping = tokens[first..].iter().take_while(|t| t.start < end).filter(|t| t.kind != Kind::Ws);
     let (Some(token), None) = (overlapping.next(), overlapping.next()) else { return false };
     match token.kind {
         Kind::Str | Kind::QIdent | Kind::Comment => start > token.start && end < token.end,
@@ -148,16 +148,13 @@ fn benign(tokens: &[Token], start: usize, end: usize) -> bool {
 
 /// `dialect` is "mysql"/"mariadb" (backslash escapes inside strings) or anything else.
 pub fn check(sql: &str, users: &[&str], dialect: &str) -> Option<Finding> {
-    if sql.len() > MAX_STATEMENT_LEN {
-        return None;
-    }
     let mut tokens: Option<Vec<Token>> = None;
     for user in users {
         if user.is_empty() || count(sql, user) == 0 || !meaningful(user) {
             continue;
         }
         let toks = tokens.get_or_insert_with(|| tokenize(sql, matches!(dialect, "mysql" | "mariadb")));
-        for start in find_all(sql, user, MAX_OCCURRENCES) {
+        for start in find_all(sql, user) {
             if !benign(toks, start, start + user.len()) {
                 let location = format!("sql.{}", if dialect.is_empty() { "db" } else { dialect });
                 return Some(Finding::new("sql-injection", location, describe(user)));
