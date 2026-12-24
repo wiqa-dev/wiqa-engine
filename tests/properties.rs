@@ -92,8 +92,8 @@ fn exercise_public_api(text: &str, bytes: &[u8], rng: &mut Rng) {
     let _ = shell::check_shell(text, &users, true);
     let _ = shell::check_argv(&users, &users);
     let _ = sql::meaningful(text);
-    let _ = sql::tokenize(text, false);
-    let _ = sql::tokenize(text, true);
+    let _ = sql::tokenize(text, "postgresql");
+    let _ = sql::tokenize(text, "mysql");
     let _ = sql::check(text, &users, "sqlite");
     let _ = ssrf::user_hosts(&users);
     let _ = ssrf::classify(text);

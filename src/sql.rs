@@ -35,13 +35,18 @@ pub fn meaningful(user: &str) -> bool {
         .any(|w| !w.is_empty() && KEYWORDS.iter().any(|k| w.eq_ignore_ascii_case(k)))
 }
 
-pub fn tokenize(sql: &str, backslash_escapes: bool) -> Vec<Token> {
+/// How a server reads its own SQL. What it takes for the end of a string or a comment decides where a user's text stands,
+/// so a rule of another server here is a way past the check.
+pub fn tokenize(sql: &str, dialect: &str) -> Vec<Token> {
+    let mysql = matches!(dialect, "mysql" | "mariadb");
+    let hash_comments = mysql || dialect.is_empty(); // elsewhere an operator: data #>> '{a}'
     let chars: Vec<(usize, char)> = sql.char_indices().collect();
     let n = chars.len();
     let at = |i: usize| if i < n { chars[i].0 } else { sql.len() };
     let ch = |i: usize| if i < n { Some(chars[i].1) } else { None };
     let mut tokens = Vec::new();
     let mut i = 0;
+    let mut run = false; // inside /*! ... */
     while i < n {
         let c = chars[i].1;
         let start = i;
@@ -49,9 +54,19 @@ pub fn tokenize(sql: &str, backslash_escapes: bool) -> Vec<Token> {
         if c.is_whitespace() {
             while i < n && chars[i].1.is_whitespace() { i += 1; }
             kind = Kind::Ws;
-        } else if (c == '-' && ch(i + 1) == Some('-')) || c == '#' {
+        } else if (c == '-' && ch(i + 1) == Some('-') && (!mysql || ch(i + 2).map_or(true, |after| after.is_whitespace() || after.is_control())))
+            || (c == '#' && hash_comments) {
             while i < n && chars[i].1 != '\n' { i += 1; }
             kind = Kind::Comment;
+        } else if c == '/' && ch(i + 1) == Some('*') && mysql && (ch(i + 2) == Some('!') || (ch(i + 2) == Some('M') && ch(i + 3) == Some('!'))) {
+            i += if ch(i + 2) == Some('!') { 3 } else { 4 }; // /*!50000 ... */ is run: only its marks say nothing
+            while ch(i).is_some_and(|c| c.is_ascii_digit()) { i += 1; }
+            run = true;
+            kind = Kind::Op;
+        } else if run && c == '*' && ch(i + 1) == Some('/') {
+            i += 2;
+            run = false;
+            kind = Kind::Op;
         } else if c == '/' && ch(i + 1) == Some('*') {
             i += 2;
             loop {
@@ -61,12 +76,13 @@ pub fn tokenize(sql: &str, backslash_escapes: bool) -> Vec<Token> {
             }
             kind = Kind::Comment;
         } else if c == '\'' || ("NnEe".contains(c) && ch(i + 1) == Some('\'')) {
+            let escapes = mysql || matches!(c, 'E' | 'e'); // PostgreSQL: E'it\'s'
             if c != '\'' { i += 1; }
             i += 1; // opening quote
             loop {
                 match ch(i) {
                     None => break,
-                    Some('\\') if backslash_escapes => { i += if i + 1 < n { 2 } else { 1 }; }
+                    Some('\\') if escapes => { i += if i + 1 < n { 2 } else { 1 }; }
                     Some('\'') => {
                         if ch(i + 1) == Some('\'') { i += 2; } else { i += 1; break; }
                     }
@@ -79,6 +95,8 @@ pub fn tokenize(sql: &str, backslash_escapes: bool) -> Vec<Token> {
             loop {
                 match ch(i) {
                     None => break,
+                    // MySQL: a string like any other
+                    Some('\\') if mysql => { i += if i + 1 < n { 2 } else { 1 }; }
                     Some('"') => { if ch(i + 1) == Some('"') { i += 2; } else { i += 1; break; } }
                     Some(_) => i += 1,
                 }
@@ -292,9 +310,9 @@ fn enclosed(tokens: &[Token], start: usize, end: usize) -> bool {
         .is_some_and(|t| matches!(t.kind, Kind::Str | Kind::QIdent | Kind::Comment) && start > t.start && end < t.end)
 }
 
-/// `dialect` is "mysql"/"mariadb" (backslash escapes inside strings) or anything else.
+/// `dialect`: "mysql", "mariadb", "postgresql", "sqlite"..., or "" when nobody knows.
 pub fn check(sql: &str, users: &[&str], dialect: &str) -> Option<Finding> {
-    let read = || tokenize(sql, matches!(dialect, "mysql" | "mariadb"));
+    let read = || tokenize(sql, dialect);
     let finding = |user: &str| {
         let location = format!("sql.{}", if dialect.is_empty() { "db" } else { dialect });
         Some(Finding::new("sql-injection", location, describe(user)))
@@ -380,6 +398,26 @@ mod tests {
         users.push("x') OR ('a'='a");
         assert!(check(&format!("INSERT INTO t (a) VALUES {rows}('x') OR ('a'='a')"), &users, "mysql").is_some());
         assert!(started.elapsed().as_millis() < 3000, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_string_ends_where_the_server_ends_it() {
+        let found = |sql: &str, user: &str, dialect: &str| check(sql, &[user], dialect).is_some();
+        let two = r#"SELECT 1 FROM t WHERE a = "\" AND b = " OR 1=1 OR "x"#; // a: a backslash, b: OR 1=1 OR
+        let or = " OR 1=1 OR ";
+        assert!(found(&format!("{two}\" = \"x\""), or, "mysql"));
+        assert!(found(&format!("{two}\" = \"x\""), or, "mariadb"));
+        assert!(!found(r#"SELECT 1 FROM t WHERE a = "it\"s" AND b = "Mona, Ali""#, "Mona, Ali", "mysql"));
+        assert!(found(r"SELECT 1 FROM t WHERE a = E'\' AND b = ' OR 1=1 OR 'x' = 'x'", or, "postgresql"));
+        assert!(!found(r"SELECT 1 FROM t WHERE a = E'it\'s' AND b = 'Mona, Ali'", "Mona, Ali", "postgresql"));
+        for dialect in ["postgresql", "sqlite"] {
+            assert!(found("SELECT d #>> '{x}' FROM t WHERE id = 1 OR 1=1 LIMIT 5", "1 OR 1=1", dialect));
+            assert!(!found("SELECT d #>> '{x}' FROM t WHERE a = 'Mona, Ali' LIMIT 5", "Mona, Ali", dialect));
+        }
+        assert!(found("SELECT 5--1 FROM t WHERE id = 1 OR 1=1 LIMIT 5", "1 OR 1=1", "mysql"));
+        assert!(found("SELECT /*!50000 1 OR 1=1 */ FROM t", "1 OR 1=1", "mysql"));
+        assert!(!found("SELECT 1 -- by Mona, Ali today", "Mona, Ali", "mysql"));
+        assert!(!found("SELECT 1 # by Mona, Ali today", "Mona, Ali", "mysql"));
     }
 
     #[test]

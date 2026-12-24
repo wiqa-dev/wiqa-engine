@@ -9,6 +9,7 @@ use crate::upload::FileScan;
 const MAX_HEADER: usize = 64_000;
 /// Different file names or types one part may give. Real clients give one or two of each.
 const MAX_READINGS: usize = 4;
+const MAX_UNWANTED: usize = 20; // files of one body that are named in the log
 const MAX_BOUNDARY: usize = 200; // the standard allows 70
 const PIECE: usize = 65_536; // of a body, looked at at a time
 const MAX_FIELDS: usize = 8_000_000; // of text kept in all, as for any other request
@@ -49,6 +50,8 @@ pub struct Multipart {
     failed: bool,
     looked: usize, // of a part's header, already searched for its end
     ambiguous: bool,
+    full: bool, // more text than is kept
+    unwanted: usize, // files reported so far
 }
 
 /// The boundary a Content-Type names; an error when parsers could read a different one, or find none where
@@ -105,7 +108,7 @@ impl Multipart {
     pub fn new(boundary: &str) -> Self {
         Multipart {
             boundary: format!("--{boundary}").into_bytes(), held: Vec::new(), state: State::Preamble, fresh: true, text: 0, failed: false, looked: 0,
-            ambiguous: false,
+            ambiguous: false, full: false, unwanted: 0,
         }
     }
 
@@ -134,6 +137,13 @@ impl Multipart {
         self.held = Vec::new();
         events.push(Event::Finding { field: field.to_string(), detail });
         false
+    }
+
+    /// A file the app should not get. The rest of the body is still read: where the host only logs this, the text after it counts.
+    fn unwanted(&mut self, field: String, detail: &'static str, events: &mut Vec<Event>) {
+        if let State::File { scans, base64, .. } = &mut self.state { scans.clear(); *base64 = None; }
+        self.unwanted += 1;
+        if self.unwanted <= MAX_UNWANTED { events.push(Event::Finding { field, detail }); }
     }
 
     /// One step over what is held; false when more bytes are needed.
@@ -165,7 +175,7 @@ impl Multipart {
                 };
                 if let State::File { field, scans, .. } = &mut self.state {
                     let field = field.clone();
-                    if let Some(detail) = scans.iter_mut().find_map(|scan| scan.push(b"")) { return self.fail(&field, detail, events); }
+                    if let Some(detail) = scans.iter_mut().find_map(|scan| scan.push(b"")) { self.unwanted(field, detail, events); }
                 }
                 true
             }
@@ -213,8 +223,8 @@ impl Multipart {
         match &mut self.state {
             State::Field { text, .. } => {
                 self.text += piece.len();
-                if self.text > MAX_FIELDS { self.failed = true; events.push(Event::TooMuchText); return false; }
-                text.extend_from_slice(piece);
+                if self.text <= MAX_FIELDS { text.extend_from_slice(piece); }
+                else if !self.full { self.full = true; events.push(Event::TooMuchText); } // the files that follow are still judged
             }
             State::File { field, scans, base64 } => {
                 let mut detail = scans.iter_mut().find_map(|scan| scan.push(piece));
@@ -226,15 +236,17 @@ impl Multipart {
             }
             _ => {}
         }
-        match hit { Some((field, detail)) => self.fail(&field, detail, events), None => true }
+        if let Some((field, detail)) = hit { self.unwanted(field, detail, events); }
+        true
     }
 
     fn end_part(&mut self, events: &mut Vec<Event>) -> bool {
         match std::mem::replace(&mut self.state, State::Done) {
+            State::Field { .. } if self.full => {}
             State::Field { name, text } => events.push(Event::Field { name, value: String::from_utf8_lossy(&text).into_owned() }),
             State::File { field, mut scans, base64 } => {
                 let mut decoded = base64.map(|b| b.scans).unwrap_or_default();
-                if let Some(detail) = scans.iter_mut().chain(decoded.iter_mut()).find_map(FileScan::finish) { return self.fail(&field, detail, events); }
+                if let Some(detail) = scans.iter_mut().chain(decoded.iter_mut()).find_map(FileScan::finish) { self.unwanted(field, detail, events); }
             }
             _ => {}
         }
@@ -410,6 +422,20 @@ mod tests {
             let events = all_cuts(&file(headers, content));
             assert!(matches!(events.last(), Some(Event::Finding { field, .. }) if field == "f"), "{headers}: {events:?}");
         }
+    }
+
+    #[test]
+    fn what_follows_an_unwanted_file_is_still_read() {
+        let bad = "--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.php\"\r\n\r\n<?php echo 1; ?>\r\n";
+        let text = "--XX\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nhello\r\n--XX--\r\n";
+        let events = all_cuts(&format!("{bad}{bad}{text}"));
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::Finding { .. })).count(), 2, "{events:?}");
+        assert_eq!(events.last(), Some(&Event::Field { name: "q".into(), value: "hello".into() }));
+        let many = read(format!("{}{text}", bad.repeat(5_000)).as_bytes(), 9_999);
+        let big = format!("--XX\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n{}\r\n", "x".repeat(MAX_FIELDS + 1));
+        let events = read(format!("{big}{bad}{text}").as_bytes(), 9_999);
+        assert!(matches!(events[..], [Event::TooMuchText, Event::File { .. }, Event::Finding { .. }]), "{events:?}");
+        assert_eq!(many.iter().filter(|e| matches!(e, Event::Finding { .. })).count(), MAX_UNWANTED);
     }
 
     #[test]
