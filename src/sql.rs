@@ -1,6 +1,7 @@
 //! SQL injection, judged structurally: a user string is an injection only if it appears in the SQL the
 //! database will parse AND changes its structure. An occurrence is benign when it sits entirely inside one
-//! string literal, quoted identifier or comment, or is exactly one number or one word.
+//! string literal, quoted identifier or comment, or is exactly one number (-5 included, where a value is
+//! expected) or one word.
 //! Bound parameters never put user text in the SQL, so they can never produce a finding.
 
 use crate::finding::{count, find_all, is_word_char, Finding};
@@ -17,7 +18,13 @@ pub enum Kind { Ws, Comment, Str, QIdent, Param, Number, Word, Op }
 pub struct Token { pub kind: Kind, pub start: usize, pub end: usize }
 
 /// Text that could change a statement's structure: punctuation or an SQL keyword as a whole word.
+///
+/// One sign alone ("*" or "=" typed in a search box) is in most statements anyway and is no attack by itself. The signs
+/// that open or close something, or do so next to their like (quotes, ; # - / |), are still judged.
 pub fn meaningful(user: &str) -> bool {
+    if user.len() == 1 && "*=,()<>+%&".contains(user) {
+        return false;
+    }
     if user.chars().any(|c| "'\"`;()=<>|&+-*/#%,".contains(c)) {
         return true;
     }
@@ -134,12 +141,42 @@ fn param_len(chars: &[(usize, char)], i: usize) -> Option<usize> {
     }
 }
 
-fn benign(tokens: &[Token], start: usize, end: usize) -> bool {
+/// Words the grammar never lets stand before a subtraction, so a minus after one starts a value.
+const BEFORE_VALUE: &[&str] = &[
+    "limit", "offset", "between", "and", "or", "not", "where", "having", "on", "when", "then", "else", "select", "by",
+    "like", "is", "interval",
+];
+
+/// "id = -5", "IN (1, -5)", "BETWEEN -5 AND 5", "LIMIT -1": a negative number where the statement expects a value. After anything else the
+/// minus would be a subtraction, which does change the statement ("price -5").
+fn negative_number(sql: &str, tokens: &[Token], first: usize, start: usize, end: usize) -> bool {
+    let (Some(minus), Some(number)) = (tokens.get(first), tokens.get(first + 1)) else { return false };
+    let exact = minus.start == start && number.end == end && number.kind == Kind::Number;
+    if !exact || &sql[minus.start..minus.end] != "-" {
+        return false;
+    }
+    let before = tokens[..first].iter().rev().find(|t| !matches!(t.kind, Kind::Ws | Kind::Comment));
+    before.is_some_and(|t| {
+        let text = &sql[t.start..t.end];
+        match t.kind {
+            Kind::Op => matches!(text, "=" | "<" | ">" | "," | "("),
+            Kind::Word => BEFORE_VALUE.iter().any(|w| text.eq_ignore_ascii_case(w)),
+            _ => false,
+        }
+    })
+}
+
+fn benign(sql: &str, tokens: &[Token], start: usize, end: usize) -> bool {
     // tokens are in order and back to back: jump to the first one that reaches past `start`
     let first = tokens.partition_point(|t| t.end <= start);
+    if negative_number(sql, tokens, first, start, end) {
+        return true;
+    }
     let mut overlapping = tokens[first..].iter().take_while(|t| t.start < end).filter(|t| t.kind != Kind::Ws);
     let (Some(token), None) = (overlapping.next(), overlapping.next()) else { return false };
     match token.kind {
+        // a whole quoted name ("a-b", as regtype prints it) is one name, like a bare word
+        Kind::QIdent if start == token.start && end == token.end => end - start > 2,
         Kind::Str | Kind::QIdent | Kind::Comment => start > token.start && end < token.end,
         Kind::Number | Kind::Word => true,
         _ => false,
@@ -155,7 +192,7 @@ pub fn check(sql: &str, users: &[&str], dialect: &str) -> Option<Finding> {
         }
         let toks = tokens.get_or_insert_with(|| tokenize(sql, matches!(dialect, "mysql" | "mariadb")));
         for start in find_all(sql, user) {
-            if !benign(toks, start, start + user.len()) {
+            if !benign(sql, toks, start, start + user.len()) {
                 let location = format!("sql.{}", if dialect.is_empty() { "db" } else { dialect });
                 return Some(Finding::new("sql-injection", location, describe(user)));
             }
@@ -219,6 +256,22 @@ mod tests {
             ("orange", "SELECT * FROM fruit WHERE name = orange"),
         ] {
             assert!(check(sql, &[user], "mysql").is_none(), "{user}");
+        }
+    }
+
+    #[test]
+    fn a_negative_number_is_a_value_only_where_one_is_expected() {
+        for sql in ["SELECT 1 WHERE id = {}", "SELECT 1 WHERE id={}", "SELECT 1 WHERE id IN (1, {})", "SELECT 1 WHERE x > {}",
+                    "SELECT 1 WHERE t BETWEEN {} AND 5", "SELECT 1 WHERE t between 1 and {}", "SELECT 1 LIMIT {}",
+                    "SELECT 1 LIMIT 5 OFFSET {}", "SELECT CASE WHEN a THEN {} ELSE {} END"] {
+            assert!(!hit("-5", sql), "{sql}");
+            assert!(!hit("-1.5", sql), "{sql}");
+        }
+        for (user, sql) in [("-5", "SELECT 1 WHERE id = 7 {}"), ("-5", "SELECT 1 WHERE id = price{}"), ("-id", "SELECT 1 WHERE id = {}"),
+                            ("--5", "SELECT 1 WHERE id = {}"), ("-5 OR 1=1", "SELECT 1 WHERE id = {}"), ("- 5", "SELECT 1 WHERE id = {}"),
+                            ("-5", "SELECT 1 WHERE id = -{}"), ("-5", "SELECT 1 LIMIT 10 {}"),
+                            ("-5", "SELECT 1 WHERE `limit` {}"), ("-5 OR 1=1", "SELECT 1 LIMIT {}")] {
+            assert!(hit(user, sql), "{user} in {sql}");
         }
     }
 
