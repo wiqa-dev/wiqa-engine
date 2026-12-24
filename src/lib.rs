@@ -152,7 +152,7 @@ pub unsafe extern "C" fn wiqa_scan_new(ptr: *const u8, len: u32) -> *mut Scan {
 #[no_mangle]
 pub unsafe extern "C" fn wiqa_scan_step(scan: *mut Scan, ptr: *const u8, len: u32, last: u32, out_len: *mut u32) -> *mut u8 {
     let piece = if ptr.is_null() || len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len as usize) };
-    let out = (*scan).step((last == 0).then_some(piece));
+    let out = scan.as_mut().map_or_else(Vec::new, |scan| scan.step((last == 0).then_some(piece)));
     *out_len = out.len() as u32;
     leak(out)
 }
