@@ -5,6 +5,7 @@
 pub mod decode;
 pub mod detect;
 pub mod finding;
+pub mod many;
 pub mod markup;
 pub mod multipart;
 pub mod path;

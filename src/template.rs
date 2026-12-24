@@ -6,7 +6,8 @@
 //! holds more than a word. A tag that only names a value ({{ name }}, {{ user.name }}) is what people write in a
 //! mail template editor, and is let through unless it names one of the engine's own objects.
 
-use crate::finding::{find_all, Finding};
+use crate::finding::Finding;
+use crate::many::{Many, Next};
 
 /// (opens, closes). A tag that only prints a value comes first.
 fn tags(syntax: &str) -> &'static [(&'static str, &'static str)] {
@@ -51,14 +52,15 @@ fn opens_code(user: &str, syntax: &str) -> bool {
     opened
 }
 
-/// Does a line the user wrote run something? The first one counts when nothing but blanks stands before it.
-fn code_in_lines(source: &str, user: &str, syntax: &str) -> bool {
-    let code: fn(&str) -> bool = match syntax { "mako" => |l| l.trim_start().starts_with('%'), "pug" => pug_code, _ => return false };
-    let starts_a_line = || find_all(source, user).into_iter().take(1000).any(|at| {
-        let before = source[..at].trim_end_matches([' ', '\t']);
-        before.is_empty() || before.ends_with(['\n', '\r'])
-    });
-    user.split(['\n', '\r']).enumerate().any(|(n, line)| code(line) && (n > 0 || starts_a_line()))
+/// The languages where a whole line may be code, and how such a line looks.
+fn line_code(syntax: &str) -> Option<fn(&str) -> bool> {
+    match syntax { "mako" => Some(|l| l.trim_start().starts_with('%')), "pug" => Some(pug_code), _ => None }
+}
+
+/// For each place in the source: do only blanks stand before it on its line?
+fn line_starts(source: &str) -> Vec<bool> {
+    let mut fresh = true;
+    source.bytes().map(|b| { let now = fresh; fresh = matches!(b, b'\n' | b'\r') || (fresh && matches!(b, b' ' | b'\t')); now }).collect()
 }
 
 /// "- var a", "= a", "p= a", "a(href=b)", "if a", "include /etc/passwd"
@@ -72,41 +74,54 @@ fn pug_code(line: &str) -> bool {
         || (rest.starts_with('(') && rest.contains('=')))
 }
 
-/// A tag of the template: where it starts, where what it holds starts and ends, where it ends.
-struct Span { from: usize, start: usize, end: usize, to: usize, statement: bool }
+/// A tag of the template: where it starts, where what it holds starts and ends, where it ends, and whether
+/// it does more than print a value.
+struct Span { from: usize, start: usize, end: usize, to: usize, code: bool }
 
 /// The user wrote part of a tag's marks, the rest came from another field ("{{" and "7*7}}").
-fn completes_a_tag(source: &str, spans: &[Span], at: usize, end: usize) -> bool {
+fn completes_a_tag(spans: &[Span], at: usize, end: usize) -> bool {
     let first = spans.partition_point(|s| s.to <= at);
     let last = spans.partition_point(|s| s.from < end);
     [Some(first), last.checked_sub(1)].into_iter().flatten().filter_map(|n| spans.get(n)).any(|s| {
-        let marks = (at < s.start && end > s.from) || (end > s.end && at < s.to);
-        marks && (s.statement || !names_a_value(source[s.start..s.end].trim_start_matches(['=', '-']).trim_end_matches('-')))
+        s.code && ((at < s.start && end > s.from) || (end > s.end && at < s.to))
     })
 }
 
 const MIN_INSIDE: usize = 4;
 
 pub fn check(source: &str, users: &[&str], syntax: &str) -> Option<Finding> {
-    let mut spans: Option<Vec<Span>> = None;
-    for user in users {
-        if user.len() < 2 || !source.contains(user) { continue; }
-        let found = || Some(Finding::new("template-injection", syntax, "user-code"));
-        if opens_code(user, syntax) || code_in_lines(source, user, syntax) { return found(); }
-        let marks = user.contains(|c: char| "{}%<>$#!".contains(c));
-        let expression = user.len() >= MIN_INSIDE
-            && (user.contains("__") || user.contains(|c: char| "()[]{}|\"'`=+*;:,".contains(c)));
-        if !marks && !expression { continue; }
-        let spans = spans.get_or_insert_with(|| inside(source, syntax));
-        if spans.is_empty() { continue; }
-        for at in find_all(source, user) {
-            let end = at + user.len();
-            let n = spans.partition_point(|s| s.end < end);
-            if expression && spans.get(n).is_some_and(|s| s.start <= at) { return found(); }
-            if marks && completes_a_tag(source, spans, at, end) { return found(); }
-        }
+    let users: Vec<&str> = users.iter().copied().filter(|u| u.len() > 1 && u.len() <= source.len()).collect();
+    if users.is_empty() { return None; }
+    let spans = inside(source, syntax);
+    let starts = if line_code(syntax).is_some() { line_starts(source) } else { Vec::new() };
+    let mut seen: Vec<Option<Holds>> = vec![None; users.len()];
+    let mut code = false;
+    let searched = Many::new(&users).search(source.as_bytes(), |index, at| {
+        let (user, end) = (users[index], at + users[index].len());
+        let holds = *seen[index].get_or_insert_with(|| holds(user, syntax));
+        let within = || spans.get(spans.partition_point(|s| s.end < end)).is_some_and(|s| s.start <= at);
+        code = holds.code || (holds.line && starts[at]) || (holds.expression && within())
+            || (holds.marks && completes_a_tag(&spans, at, end));
+        if code { Next::Stop } else { Next::All }
+    });
+    (code || !searched).then(|| Finding::new("template-injection", syntax, "user-code"))
+}
+
+/// What a text the user sent holds. code: by itself. line: a first line that is code where it starts a line.
+/// marks: a part of a tag's marks. expression: more than a word.
+#[derive(Clone, Copy)]
+struct Holds { code: bool, line: bool, marks: bool, expression: bool }
+
+fn holds(user: &str, syntax: &str) -> Holds {
+    let is_code = line_code(syntax).unwrap_or(|_| false);
+    let mut lines = user.split(['\n', '\r']);
+    let line = lines.next().is_some_and(is_code);
+    Holds {
+        code: opens_code(user, syntax) || lines.any(is_code), line,
+        marks: user.contains(|c: char| "{}%<>$#!".contains(c)),
+        expression: user.len() >= MIN_INSIDE
+            && (user.contains("__") || user.contains(|c: char| "()[]{}|\"'`=+*;:,".contains(c))),
     }
-    None
 }
 
 /// Where the template's own tags are, without their marks, in order.
@@ -117,7 +132,9 @@ fn inside(source: &str, syntax: &str) -> Vec<Span> {
         while let Some(at) = source[from..].find(open) {
             let start = from + at + open.len();
             let Some(end) = source[start..].find(close) else { break };
-            out.push(Span { from: from + at, start, end: start + end, to: start + end + close.len(), statement: *open == "{%" });
+            let shown = source[start..start + end].trim_start_matches(['=', '-']).trim_end_matches('-');
+            let code = *open == "{%" || !names_a_value(shown);
+            out.push(Span { from: from + at, start, end: start + end, to: start + end + close.len(), code });
             from = start + end + close.len();
         }
     }

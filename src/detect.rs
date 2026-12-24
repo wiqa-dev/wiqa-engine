@@ -30,8 +30,11 @@ pub fn regex_risk(value: &str) -> bool {
         return false;
     }
     let c: Vec<char> = value.chars().collect();
+    let mut escaped = false; // "\\(" is a bracket in the text, not a group
     for open in 0..c.len() {
-        if c[open] != '(' { continue; }
+        let group = c[open] == '(' && !escaped;
+        escaped = c[open] == '\\' && !escaped;
+        if !group { continue; }
         let (mut j, mut quantified_inside, mut alternation) = (open + 1, false, false);
         let close = loop {
             match c.get(j) {
