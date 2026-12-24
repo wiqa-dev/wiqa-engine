@@ -8,6 +8,7 @@ pub mod finding;
 pub mod markup;
 pub mod multipart;
 pub mod path;
+pub mod record;
 pub mod shell;
 pub mod sql;
 pub mod ssrf;
@@ -24,6 +25,7 @@ pub const OP_CLASSIFY: u32 = 6;
 pub const OP_REGEX: u32 = 7;
 pub const OP_XSS: u32 = 8;
 pub const OP_SCAN: u32 = 9;
+pub const OP_RECORD: u32 = 10;
 
 fn line(f: Option<Finding>) -> String {
     f.map(|f| format!("{}\t{}\t{}", f.kind, f.location, f.detail)).unwrap_or_default()
@@ -38,6 +40,7 @@ fn line(f: Option<Finding>) -> String {
 /// 6 classify: [address]                       -> reason or ""
 /// 7 regex / 8 xss: [value]                    -> "1" or ""
 /// 9 scan: [values...]                         -> "index\tregex|xss" per risky value
+/// 10 record: [statement, dialect]             -> see `record::encode`, one per line ("selected" on one line)
 pub fn dispatch(op: u32, args: &[&str]) -> String {
     let rest = |n: usize| if args.len() > n { &args[n..] } else { &[][..] };
     match op {
@@ -60,6 +63,9 @@ pub fn dispatch(op: u32, args: &[&str]) -> String {
             }
             out.join("\n")
         }
+        OP_RECORD if args.len() >= 2 => record::of(args[0], args[1])
+            .map(|r| record::encode(&r).iter().map(|l| l.replace(['\n', '\r'], " ")).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default(),
         _ => String::new(),
     }
 }
