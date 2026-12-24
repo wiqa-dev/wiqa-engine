@@ -5,10 +5,13 @@
 pub mod decode;
 pub mod detect;
 pub mod finding;
+pub mod markup;
+pub mod multipart;
 pub mod path;
 pub mod shell;
 pub mod sql;
 pub mod ssrf;
+pub mod upload;
 
 use finding::Finding;
 
@@ -73,6 +76,82 @@ pub fn decode_args(bytes: &[u8]) -> Vec<String> {
         i = end;
     }
     out
+}
+
+// ---- files and multipart bodies, piece by piece ------------------------------------------------
+
+/// What a host holds while an upload arrives.
+pub enum Scan { File { field: String, scan: upload::FileScan }, Multipart(multipart::Multipart) }
+
+impl Scan {
+    /// ["file", field, name, content type] or ["multipart", boundary]
+    fn new(args: &[&str]) -> Option<Scan> {
+        match args {
+            ["file", field, name, kind] => Some(Scan::File { field: field.to_string(), scan: upload::FileScan::new(name, kind) }),
+            ["multipart", boundary] => Some(Scan::Multipart(multipart::Multipart::new(boundary))),
+            _ => None,
+        }
+    }
+
+    /// The answer in the wire format: "finding" field detail | "field" name value | "file" field name | "overflow".
+    fn step(&mut self, piece: Option<&[u8]>) -> Vec<u8> {
+        use multipart::Event;
+        let events = match self {
+            Scan::File { field, scan } => match match piece { Some(p) => scan.push(p), None => scan.finish() } {
+                Some(detail) => vec![Event::Finding { field: field.clone(), detail }],
+                None => Vec::new(),
+            },
+            Scan::Multipart(scan) => match piece { Some(p) => scan.push(p), None => scan.finish() },
+        };
+        let mut out = Vec::new();
+        for event in &events {
+            match event {
+                Event::Finding { field, detail } => encode(&mut out, &["finding", field, detail]),
+                Event::Field { name, value } => encode(&mut out, &["field", name, value]),
+                Event::File { field, name } => encode(&mut out, &["file", field, name]),
+                Event::TooMuchText => encode(&mut out, &["overflow", "", ""]),
+            }
+        }
+        out
+    }
+}
+
+fn encode(out: &mut Vec<u8>, parts: &[&str]) {
+    for part in parts {
+        out.extend((part.len() as u32).to_le_bytes());
+        out.extend(part.as_bytes());
+    }
+}
+
+/// Starts a scan from encoded args. Free it with `wiqa_scan_free`. Null when the args make no sense.
+///
+/// # Safety
+/// `ptr..ptr+len` must be readable.
+#[no_mangle]
+pub unsafe extern "C" fn wiqa_scan_new(ptr: *const u8, len: u32) -> *mut Scan {
+    let owned = decode_args(if ptr.is_null() { &[] } else { std::slice::from_raw_parts(ptr, len as usize) });
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    Scan::new(&args).map_or(std::ptr::null_mut(), |scan| Box::into_raw(Box::new(scan)))
+}
+
+/// The next piece, or the end when `last` is not 0 (then `ptr` is not read). Returns the answer like
+/// `wiqa_call_native`: the pointer, with its length in `out_len`; free it with `wiqa_free`.
+///
+/// # Safety
+/// `scan` must come from `wiqa_scan_new` and be used by one thread at a time.
+#[no_mangle]
+pub unsafe extern "C" fn wiqa_scan_step(scan: *mut Scan, ptr: *const u8, len: u32, last: u32, out_len: *mut u32) -> *mut u8 {
+    let piece = if ptr.is_null() || len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len as usize) };
+    let out = (*scan).step((last == 0).then_some(piece));
+    *out_len = out.len() as u32;
+    leak(out)
+}
+
+/// # Safety
+/// `scan` must come from `wiqa_scan_new` and be freed once.
+#[no_mangle]
+pub unsafe extern "C" fn wiqa_scan_free(scan: *mut Scan) {
+    if !scan.is_null() { drop(Box::from_raw(scan)); }
 }
 
 // ---- WebAssembly ABI ------------------------------------------------------------------------
