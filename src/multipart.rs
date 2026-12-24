@@ -8,7 +8,7 @@ use crate::upload::FileScan;
 
 const MAX_HEADER: usize = 64_000;
 /// Different file names or types one part may give. Real clients give one or two of each.
-const MAX_READINGS: usize = 8;
+const MAX_READINGS: usize = 4;
 const MAX_FIELDS: usize = 8_000_000; // of text kept in all, as for any other request
 
 #[derive(Debug, PartialEq)]
@@ -81,8 +81,12 @@ pub fn boundary_of(content_type: &str) -> Result<String, ()> {
         if value.is_empty() || !value.chars().all(|c| plain(c) || c == ' ') || found.is_some() { return Err(()); }
         found = Some(value.to_string());
     }
-    // the word anywhere else is something another parser may take for the parameter
-    if content_type.to_ascii_lowercase().matches("boundary").count() != mentions + found.as_ref().map_or(0, |b| b.to_ascii_lowercase().matches("boundary").count()) {
+    // "boundary=" or "boundary*0=" anywhere else is something another parser may take for the parameter
+    let lower = content_type.to_ascii_lowercase();
+    let written = lower.match_indices("boundary").filter(|(at, word)| {
+        lower[at + word.len()..].trim_start_matches(|c: char| c == '*' || c == ' ' || c == '\t' || c.is_ascii_digit()).starts_with('=')
+    }).count();
+    if written > mentions {
         return Err(());
     }
     found.ok_or(())
@@ -255,7 +259,8 @@ impl Multipart {
         }
         if kinds.is_empty() { kinds.push(String::new()); }
         // a header written twice is read by one parser as the first and by another as the last: judge every pair
-        let scans = || names.iter().flat_map(|n| kinds.iter().map(move |k| FileScan::new(n, k))).collect::<Vec<_>>();
+        let scans = || names.iter().flat_map(|n| kinds.iter().map(move |k| FileScan::new(n, k)))
+            .fold(Vec::<FileScan>::new(), |mut kept, scan| { if !kept.iter().any(|k| k.same_rules(&scan)) { kept.push(scan); } kept });
         for name in &names { events.push(Event::File { field: field.clone(), name: name.clone() }); }
         Some(State::File { scans: scans(), base64: encoded.then(|| Base64 { bits: 0, count: 0, scans: scans() }), field })
     }
@@ -348,7 +353,8 @@ mod tests {
             ("multipart/form-data; x=\"boundary=AAA\"; boundary=BB", None), ("multipart/form-data; boundary=A; boundary=B", None),
             ("multipart/form-data; boundary*=utf-8''BB", None), ("multipart/form-data; boundary*0=A; boundary*1=B", None),
             ("multipart/form-data; boundary=\"A\\\"B\"", None), ("multipart/form-data; boundary=\"A", None),
-            ("multipart/form-data; xboundary=A", None), ("multipart/form-data; boundary=\"A\"B", None), ("multipart/form-data", None),
+            ("multipart/form-data; xboundary=A", None), ("multipart/form-data; boundary=\"A\"B", None),
+            ("multipart/form-data; start=\"<boundary@x>\"; boundary=B; name=\"boundary_test\"", Some("B")), ("multipart/form-data; boundary=myboundary", Some("myboundary")), ("multipart/form-data", None),
         ] {
             assert_eq!(boundary_of(header).ok().as_deref(), want, "{header}");
         }

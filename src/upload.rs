@@ -33,7 +33,7 @@ enum Encoding { Unknown, Bytes, Utf16Le, Utf16Be }
 enum Start { Waiting, Page, Other }
 
 /// What to look for, from the file's name and declared type.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 struct Rules {
     config: bool,
     server: bool,
@@ -98,6 +98,8 @@ impl FileScan {
             markup: Markup::new(), active: false,
         }
     }
+
+    pub fn same_rules(&self, other: &FileScan) -> bool { self.rules == other.rules }
 
     /// Judges the next piece. Some(detail) from the piece that completes something harmful.
     pub fn push(&mut self, piece: &[u8]) -> Option<&'static str> {
@@ -189,7 +191,7 @@ impl FileScan {
         }
         let gap = next.map_or(true, is_space);
         // PHP needs the space, so it is never there by chance in a photo; it runs if the server includes the file
-        let hidden = (self.rules.passive && ((tag == "?php" && gap) || short_echo(tag)))
+        let hidden = (self.rules.passive && ((tag == "?php" && gap) || short_echo(tag, next.is_none())))
             || (self.rules.image && tag == "script" && (gap || next == Some(u32::from(b'>'))));
         if hidden { self.verdict = Some("disguised"); }
         hidden
@@ -217,13 +219,18 @@ impl FileScan {
     }
 }
 
-/// "<?=`$_GET[0]`?>" runs like "<?php". Three characters do turn up in a photo by chance, twelve readable ones
-/// after them with a call or a variable among them do not (less than once in a million 5 MB photos).
-fn short_echo(tag: &str) -> bool {
-    tag.strip_prefix("?=").is_some_and(|code| {
-        let readable = |c: char| c == ' ' || c.is_ascii_graphic() || matches!(c, '\t' | '\n' | '\r');
-        code.chars().count() == SHORT_ECHO && code.chars().all(readable) && code.contains(['$', '(', '`'])
-    })
+/// "<?=`id`?>" runs like "<?php". Three characters do turn up in a photo by chance (one 5 MB photo in three), so what
+/// follows has to be something PHP runs: a request variable, a command in backquotes, or readable text with a call or a
+/// variable that goes on for twelve characters or ends in "?>". By chance: about one photo in a hundred thousand.
+fn short_echo(tag: &str, ended: bool) -> bool {
+    let Some(code) = tag.strip_prefix("?=").map(|c| c.trim_start_matches([' ', '\t', '\n', '\r'])) else { return false };
+    let letters = |s: &str| s.chars().take(3).filter(char::is_ascii_alphabetic).count() == 3;
+    if code.strip_prefix("$_").is_some_and(letters) || code.strip_prefix("$globals").is_some() { return true; }
+    let readable = |c: char| c == ' ' || c.is_ascii_graphic() || matches!(c, '\t' | '\n' | '\r');
+    let run = code.find(|c| !readable(c)).map_or(code, |at| &code[..at]);
+    if run.strip_prefix('`').and_then(|c| c.find('`')).is_some_and(|n| n >= 2) { return true; }
+    let whole = run.find("?>").or((run.len() == code.len() && (tag.len() >= TAG_KEPT || (ended && run.len() > 3))).then_some(run.len()));
+    whole.is_some_and(|end| run[..end].contains(['$', '(', '`']))
 }
 
 /// A whole file at once.
@@ -265,6 +272,11 @@ mod tests {
             ("a.png", "", photo_then("<?php"), "disguised"),
             ("a.png", "", photo_then("<?= system($_GET[0]) ?>"), "disguised"),
             ("a.png", "", photo_then("<?=`$_GET[0]`?>"), "disguised"),
+            ("a.png", "", photo_then("<?=`id`?>"), "disguised"),
+            ("a.png", "", photo_then("<?=$_GET[0]?>"), "disguised"),
+            ("a.png", "", photo_then("<?= `id`;"), "disguised"),
+            ("a.png", "", photo_then("<?=system(ls)?>"), "disguised"),
+            ("a.png", "", [photo_then("<?=`id`?>"), vec![0xFF; 20]].concat(), "disguised"),
             ("a.gif", "", b"GIF89a/*<script>x</script>".to_vec(), "disguised"),
             ("a.pdf", "", b"MZ\x90\x00program".to_vec(), "disguised"),
             ("a.txt", "", b"\xEF\xBB\xBF<!DOCTYPE html><body onload=x>".to_vec(), "disguised"),
