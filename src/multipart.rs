@@ -7,6 +7,8 @@
 use crate::upload::FileScan;
 
 const MAX_HEADER: usize = 64_000;
+/// Different file names or types one part may give. Real clients give one or two of each.
+const MAX_READINGS: usize = 8;
 const MAX_FIELDS: usize = 8_000_000; // of text kept in all, as for any other request
 
 #[derive(Debug, PartialEq)]
@@ -43,18 +45,68 @@ pub struct Multipart {
     fresh: bool, // nothing of this part's content was seen yet, so a boundary may follow at once
     text: usize,
     failed: bool,
+    looked: usize, // of a part's header, already searched for its end
+    ambiguous: bool,
+}
+
+/// The boundary a Content-Type names; an error when parsers could read a different one, or find none where
+/// another finds one: `x="boundary=A"; boundary=B`, two boundaries, boundary*=...
+pub fn boundary_of(content_type: &str) -> Result<String, ()> {
+    let mut found: Option<String> = None;
+    let mut rest = content_type.find(';').map_or("", |at| &content_type[at + 1..]);
+    let mut mentions = 0;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', ';']);
+        if rest.is_empty() { break; }
+        let end = rest.find(['=', ';']).unwrap_or(rest.len());
+        let key = rest[..end].trim().to_ascii_lowercase();
+        rest = &rest[end..];
+        let mut value = "";
+        if let Some(after) = rest.strip_prefix('=') {
+            let after = after.trim_start_matches([' ', '\t']);
+            if let Some(quoted) = after.strip_prefix('"') {
+                let close = quoted.find('"').ok_or(())?;
+                value = &quoted[..close];
+                rest = quoted[close + 1..].trim_start_matches([' ', '\t']);
+                if !(rest.is_empty() || rest.starts_with(';')) { return Err(()); }
+            } else {
+                let close = after.find(';').unwrap_or(after.len());
+                value = after[..close].trim_end_matches([' ', '\t']);
+                rest = &after[close..];
+            }
+        }
+        if key != "boundary" { continue; }
+        mentions += 1;
+        let plain = |c: char| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | ';');
+        if value.is_empty() || !value.chars().all(|c| plain(c) || c == ' ') || found.is_some() { return Err(()); }
+        found = Some(value.to_string());
+    }
+    // the word anywhere else is something another parser may take for the parameter
+    if content_type.to_ascii_lowercase().matches("boundary").count() != mentions + found.as_ref().map_or(0, |b| b.to_ascii_lowercase().matches("boundary").count()) {
+        return Err(());
+    }
+    found.ok_or(())
 }
 
 impl Multipart {
+    /// For a whole Content-Type. A boundary that can be read in two ways fails with the first piece.
+    pub fn of(content_type: &str) -> Self {
+        let named = boundary_of(content_type);
+        let ambiguous = named.is_err();
+        Multipart { ambiguous, ..Multipart::new(&named.unwrap_or_default()) }
+    }
+
     pub fn new(boundary: &str) -> Self {
         Multipart {
-            boundary: format!("--{boundary}").into_bytes(), held: Vec::new(), state: State::Preamble, fresh: true, text: 0, failed: false,
+            boundary: format!("--{boundary}").into_bytes(), held: Vec::new(), state: State::Preamble, fresh: true, text: 0, failed: false, looked: 0,
+            ambiguous: false,
         }
     }
 
     pub fn push(&mut self, piece: &[u8]) -> Vec<Event> {
         let mut events = Vec::new();
         if self.failed { return events; }
+        if self.ambiguous && !piece.is_empty() { self.fail("", "malformed", &mut events); return events; }
         self.held.extend_from_slice(piece);
         while !self.failed && self.advance(&mut events) {}
         events
@@ -91,12 +143,18 @@ impl Multipart {
                 true
             }
             State::Header => {
-                let Some(end) = find(&self.held, b"\r\n\r\n") else {
+                let from = self.looked.saturating_sub(3);
+                let Some(end) = find(&self.held[from..], b"\r\n\r\n").map(|at| at + from) else {
+                    self.looked = self.held.len();
                     return if self.held.len() > MAX_HEADER { self.fail("", "malformed", events) } else { false };
                 };
                 let head: Vec<u8> = self.held.drain(..end + 4).collect();
                 self.fresh = true;
-                self.state = self.open_part(&head[..end], events);
+                self.looked = 0;
+                self.state = match self.open_part(&head[..end], events) {
+                    Some(state) => state,
+                    None => return self.fail("", "malformed", events),
+                };
                 if let State::File { field, scans, .. } = &mut self.state {
                     let field = field.clone();
                     if let Some(detail) = scans.iter_mut().find_map(|scan| scan.push(b"")) { return self.fail(&field, detail, events); }
@@ -175,7 +233,7 @@ impl Multipart {
         true
     }
 
-    fn open_part(&mut self, head: &[u8], events: &mut Vec<Event>) -> State {
+    fn open_part(&mut self, head: &[u8], events: &mut Vec<Event>) -> Option<State> {
         let text = String::from_utf8_lossy(head).replace("\r\n ", " ").replace("\r\n\t", " "); // folded lines
         let (mut field, mut names, mut kinds, mut encoded) = (String::new(), Vec::new(), Vec::new(), false);
         for line in text.split(['\r', '\n']) {
@@ -189,12 +247,17 @@ impl Multipart {
                 _ => {}
             }
         }
-        if names.is_empty() { return State::Field { name: field, text: Vec::new() }; }
+        if names.is_empty() { return Some(State::Field { name: field, text: Vec::new() }); }
+        for list in [&mut names, &mut kinds] {
+            let mut seen = std::collections::HashSet::new();
+            list.retain(|item: &String| seen.insert(item.clone()));
+            if list.len() > MAX_READINGS { return None; }
+        }
         if kinds.is_empty() { kinds.push(String::new()); }
         // a header written twice is read by one parser as the first and by another as the last: judge every pair
         let scans = || names.iter().flat_map(|n| kinds.iter().map(move |k| FileScan::new(n, k))).collect::<Vec<_>>();
         for name in &names { events.push(Event::File { field: field.clone(), name: name.clone() }); }
-        State::File { scans: scans(), base64: encoded.then(|| Base64 { bits: 0, count: 0, scans: scans() }), field }
+        Some(State::File { scans: scans(), base64: encoded.then(|| Base64 { bits: 0, count: 0, scans: scans() }), field })
     }
 }
 
@@ -274,6 +337,34 @@ mod tests {
 
     fn file(headers: &str, content: &str) -> String {
         format!("--XX\r\nContent-Disposition: form-data; name=\"f\"; {headers}\r\n\r\n{content}\r\n--XX--\r\n")
+    }
+
+    #[test]
+    fn a_boundary_is_read_in_one_way_or_not_at_all() {
+        for (header, want) in [
+            ("multipart/form-data; boundary=XX", Some("XX")), ("multipart/form-data; charset=utf-8; BOUNDARY=\"X X\"", Some("X X")),
+            ("multipart/form-data;boundary=----WebKitFormBoundaryAbC123", Some("----WebKitFormBoundaryAbC123")),
+            ("multipart/form-data; boundary = XX ;", Some("XX")), ("multipart/form-data; boundary=\"=_Part(1),2:3/4?\"", Some("=_Part(1),2:3/4?")),
+            ("multipart/form-data; x=\"boundary=AAA\"; boundary=BB", None), ("multipart/form-data; boundary=A; boundary=B", None),
+            ("multipart/form-data; boundary*=utf-8''BB", None), ("multipart/form-data; boundary*0=A; boundary*1=B", None),
+            ("multipart/form-data; boundary=\"A\\\"B\"", None), ("multipart/form-data; boundary=\"A", None),
+            ("multipart/form-data; xboundary=A", None), ("multipart/form-data; boundary=\"A\"B", None), ("multipart/form-data", None),
+        ] {
+            assert_eq!(boundary_of(header).ok().as_deref(), want, "{header}");
+        }
+        let mut scan = Multipart::of("multipart/form-data; x=\"boundary=AAA\"; boundary=BB");
+        assert_eq!(scan.push(b"--BB"), vec![Event::Finding { field: "".into(), detail: "malformed" }]);
+    }
+
+    #[test]
+    fn hostile_headers_cost_nothing() {
+        let body = file(&format!("{}\r\n{}", "filename=a;".repeat(1900), "Content-Type: x\r\n".repeat(1700)), "x");
+        assert!(!read(body.as_bytes(), body.len()).iter().any(|e| matches!(e, Event::Finding { .. }))); // one name, one type
+        let names: String = (0..1900).map(|n| format!("filename=a{n};")).collect();
+        assert_eq!(read(file(&names, "x").as_bytes(), 9999), vec![Event::Finding { field: "".into(), detail: "malformed" }]);
+        let started = std::time::Instant::now();
+        read(file(&format!("filename=a\r\nX: {}", "y".repeat(63_000)), "x").as_bytes(), 1);
+        assert!(started.elapsed().as_millis() < 1000, "{:?}", started.elapsed());
     }
 
     #[test]

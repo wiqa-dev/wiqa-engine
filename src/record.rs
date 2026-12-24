@@ -9,6 +9,8 @@ use crate::sql::{tokenize, Kind, Token};
 /// Words that end a WHERE.
 const AFTER_WHERE: &[&str] = &["order", "group", "limit", "returning", "for", "having", "offset", "union", "intersect",
     "except", "window", "fetch", "on"];
+/// Parentheses inside parentheses that are read; deeper ones, which nobody writes, give nothing.
+const MAX_LEVELS: usize = 64;
 /// Words that cannot be a table's alias.
 const NOT_ALIAS: &[&str] = &["where", "set", "join", "inner", "left", "right", "full", "cross", "natural", "using",
     "tablesample", "index", "use", "force", "ignore", "partition"];
@@ -122,14 +124,14 @@ pub fn of(sql: &str, dialect: &str) -> Option<Record> {
 
     let mentioned = (start..end).filter(|&i| r.is_name(i)).map(|i| plain(r.text(i))).collect();
     let mut conditions = Vec::new();
-    all_of(&r, start, end, &mut |from, to| {
+    all_of(&r, start, end, 0, &mut |from, to| {
         if let Some(condition) = equality(&r, from, to, &names, several) { conditions.push(condition); }
     });
     Some(Record { verb, table, mentioned, conditions, selected })
 }
 
 /// Calls `each` for every condition joined by AND between from and to, inside plain parentheses too.
-fn all_of(r: &Reader, from: usize, to: usize, each: &mut impl FnMut(usize, usize)) {
+fn all_of(r: &Reader, from: usize, to: usize, level: usize, each: &mut impl FnMut(usize, usize)) {
     let mut depth = 0i32;
     let mut between = false;
     let mut cuts = vec![from];
@@ -146,8 +148,7 @@ fn all_of(r: &Reader, from: usize, to: usize, each: &mut impl FnMut(usize, usize
     for (n, &start) in cuts.iter().enumerate() {
         let end = cuts.get(n + 1).map_or(to, |next| next - 1);
         if r.is(start, "(") && end > start + 1 && closes(r, start) == Some(end - 1) {
-            // "WHERE ((((..." is read level by level; far beyond what anyone writes it gives nothing
-            if start - from < 64 { all_of(r, start + 1, end - 1, each); }
+            if level < MAX_LEVELS { all_of(r, start + 1, end - 1, level + 1, each); }
         } else {
             each(start, end);
         }
@@ -255,6 +256,15 @@ mod tests {
             assert_eq!(shown(sql), want, "{sql}");
         }
         assert_eq!(of("SELECT t FROM orders WHERE id = 1 AND \"OwnerId\" = 2", "").unwrap().mentioned, ["id", "and", "ownerid"]);
+    }
+
+    #[test]
+    fn nested_parentheses_end() {
+        for (levels, want) in [(60, "select t id=l1"), (100_000, "select t ")] {
+            let started = std::time::Instant::now();
+            assert_eq!(shown(&format!("select * from t where {}id = 1{}", "(".repeat(levels), ")".repeat(levels))), want);
+            assert!(started.elapsed().as_secs() < 3);
+        }
     }
 
     #[test]

@@ -23,7 +23,8 @@ const PAGE_START: &[&str] = &["<!doctype", "<html", "<script", "<svg", "<?xml", 
 /// What else a browser takes for a page when it sniffs a file with a wrong type (WHATWG MIME Sniffing).
 const SNIFFED_START: &[&str] = &["<!--", "<h1", "<div", "<font", "<table", "<a", "<style", "<title", "<b", "<br", "<p"];
 const START_WITHIN: usize = 2048;
-const TAG_KEPT: usize = 12;
+const SHORT_ECHO: usize = 12; // characters after "<?=" that are looked at
+const TAG_KEPT: usize = SHORT_ECHO + 2;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Encoding { Unknown, Bytes, Utf16Le, Utf16Be }
@@ -188,7 +189,7 @@ impl FileScan {
         }
         let gap = next.map_or(true, is_space);
         // PHP needs the space, so it is never there by chance in a photo; it runs if the server includes the file
-        let hidden = (self.rules.passive && tag == "?php" && gap)
+        let hidden = (self.rules.passive && ((tag == "?php" && gap) || short_echo(tag)))
             || (self.rules.image && tag == "script" && (gap || next == Some(u32::from(b'>'))));
         if hidden { self.verdict = Some("disguised"); }
         hidden
@@ -214,6 +215,15 @@ impl FileScan {
         if !ended && (PAGE_START.iter().any(|s| possible(&s)) || SNIFFED_START.iter().any(|s| possible(&s))) { return Start::Waiting; }
         Start::Other
     }
+}
+
+/// "<?=`$_GET[0]`?>" runs like "<?php". Three characters do turn up in a photo by chance, twelve readable ones
+/// after them with a call or a variable among them do not (less than once in a million 5 MB photos).
+fn short_echo(tag: &str) -> bool {
+    tag.strip_prefix("?=").is_some_and(|code| {
+        let readable = |c: char| c == ' ' || c.is_ascii_graphic() || matches!(c, '\t' | '\n' | '\r');
+        code.chars().count() == SHORT_ECHO && code.chars().all(readable) && code.contains(['$', '(', '`'])
+    })
 }
 
 /// A whole file at once.
@@ -253,6 +263,8 @@ mod tests {
             ("a.jpg", "image/jpeg", b" \n<!-- --><p onclick=x>".to_vec(), "disguised"),
             ("a.png", "", photo_then("<?php echo 1;"), "disguised"),
             ("a.png", "", photo_then("<?php"), "disguised"),
+            ("a.png", "", photo_then("<?= system($_GET[0]) ?>"), "disguised"),
+            ("a.png", "", photo_then("<?=`$_GET[0]`?>"), "disguised"),
             ("a.gif", "", b"GIF89a/*<script>x</script>".to_vec(), "disguised"),
             ("a.pdf", "", b"MZ\x90\x00program".to_vec(), "disguised"),
             ("a.txt", "", b"\xEF\xBB\xBF<!DOCTYPE html><body onload=x>".to_vec(), "disguised"),

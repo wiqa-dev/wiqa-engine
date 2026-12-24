@@ -12,6 +12,7 @@ pub mod record;
 pub mod shell;
 pub mod sql;
 pub mod ssrf;
+pub mod template;
 pub mod upload;
 
 use finding::Finding;
@@ -26,6 +27,7 @@ pub const OP_REGEX: u32 = 7;
 pub const OP_XSS: u32 = 8;
 pub const OP_SCAN: u32 = 9;
 pub const OP_RECORD: u32 = 10;
+pub const OP_TEMPLATE: u32 = 11;
 
 fn line(f: Option<Finding>) -> String {
     f.map(|f| format!("{}\t{}\t{}", f.kind, f.location, f.detail)).unwrap_or_default()
@@ -40,6 +42,7 @@ fn line(f: Option<Finding>) -> String {
 /// 6 classify: [address]                       -> reason or ""
 /// 7 regex / 8 xss: [value]                    -> "1" or ""
 /// 9 scan: [values...]                         -> "index\tregex|xss" per risky value
+/// 11 template: [source, syntax, users...]     -> like sql
 /// 10 record: [statement, dialect]             -> see `record::encode`, one per line ("selected" on one line)
 pub fn dispatch(op: u32, args: &[&str]) -> String {
     let rest = |n: usize| if args.len() > n { &args[n..] } else { &[][..] };
@@ -66,6 +69,7 @@ pub fn dispatch(op: u32, args: &[&str]) -> String {
         OP_RECORD if args.len() >= 2 => record::of(args[0], args[1])
             .map(|r| record::encode(&r).iter().map(|l| l.replace(['\n', '\r'], " ")).collect::<Vec<_>>().join("\n"))
             .unwrap_or_default(),
+        OP_TEMPLATE if args.len() >= 2 => line(template::check(args[0], rest(2), args[1])),
         _ => String::new(),
     }
 }
@@ -90,11 +94,11 @@ pub fn decode_args(bytes: &[u8]) -> Vec<String> {
 pub enum Scan { File { field: String, scan: upload::FileScan }, Multipart(multipart::Multipart) }
 
 impl Scan {
-    /// ["file", field, name, content type] or ["multipart", boundary]
+    /// ["file", field, name, content type] or ["multipart", the request's Content-Type]
     fn new(args: &[&str]) -> Option<Scan> {
         match args {
             ["file", field, name, kind] => Some(Scan::File { field: field.to_string(), scan: upload::FileScan::new(name, kind) }),
-            ["multipart", boundary] => Some(Scan::Multipart(multipart::Multipart::new(boundary))),
+            ["multipart", content_type] => Some(Scan::Multipart(multipart::Multipart::of(content_type))),
             _ => None,
         }
     }
