@@ -122,14 +122,24 @@ impl Multipart {
             if before.ends_with(b"\n") || before.ends_with(b"\r") { return self.fail("", "malformed", events); }
             from = at + 1;
         }
-        // the end may be the beginning of "\r\n--boundary"
-        let ready = self.held.len().saturating_sub(self.boundary.len() + 2);
+        // only what may be the beginning of a boundary waits; the rest is judged now, because the host hands
+        // over the whole piece as soon as this returns
+        let ready = self.held.len() - self.begun_boundary();
         if ready > 0 {
             let content: Vec<u8> = self.held.drain(..ready).collect();
             self.fresh = false;
             self.content(&content, events);
         }
         false
+    }
+
+    /// Length of the longest end of `held` that a boundary, with or without its line break, may start with.
+    fn begun_boundary(&self) -> usize {
+        let line = [b"\r\n", self.boundary.as_slice()].concat();
+        let bare = [b"\r", self.boundary.as_slice()].concat();
+        let starts = [&line[..], &line[1..], &line[2..], &bare[..]]; // "\n--" and "--" too: they are looked at when complete
+        let longest = line.len().min(self.held.len());
+        (1..=longest).rev().find(|n| starts.iter().any(|s| s.starts_with(&self.held[self.held.len() - n..]))).unwrap_or(0)
     }
 
     fn content(&mut self, piece: &[u8], events: &mut Vec<Event>) -> bool {
@@ -291,6 +301,14 @@ mod tests {
             let events = all_cuts(&file(headers, content));
             assert!(matches!(events.last(), Some(Event::Finding { field, .. }) if field == "f"), "{headers}: {events:?}");
         }
+    }
+
+    #[test]
+    fn code_is_reported_by_the_piece_that_holds_it() {
+        let head = "--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\n\r\nPNG";
+        let mut scan = Multipart::new("XX");
+        assert_eq!(scan.push(head.as_bytes()).len(), 1);
+        assert!(matches!(scan.push(b"<?php x").as_slice(), [Event::Finding { .. }]));
     }
 
     #[test]
