@@ -2,7 +2,10 @@
 //! Fires only when a value the user sent appears in the command and is not fully quoted: a shell
 //! metacharacter the shell would act on, a quote that ends the quoting, or an option the user slipped in.
 
-use crate::finding::{count, overlapping, Finding};
+use std::collections::HashSet;
+
+use crate::finding::Finding;
+use crate::many::{Many, Next};
 
 const POSIX_META: &str = ";|&`$()<>\n\r";
 const WINDOWS_META: &str = "&|<>^\n\r%";
@@ -100,24 +103,32 @@ fn has_windows_variable(user: &str) -> bool {
     false
 }
 
-fn safe_occurrences(words: &[Word], user: &str, windows: bool) -> usize {
-    let active: &str = if windows { if has_windows_variable(user) { "%" } else { "" } } else { "$`" };
-    let needle: Vec<char> = user.chars().collect();
-    let mut total = 0;
+/// None when there are too many to count. For each value: how often the command holds it, and how often it does so inside one word, with nothing in it the shell expands.
+fn occurrences(command: &str, words: &[Word], users: &[&str], windows: bool) -> Option<Vec<(usize, usize)>> {
+    let many = Many::new(users);
+    let (mut counts, mut free_from) = (vec![(0, 0); users.len()], vec![0; users.len()]);
+    let counted = many.search(command.as_bytes(), |index, start| {
+        if start >= free_from[index] { counts[index].0 += 1; free_from[index] = start + users[index].len(); }
+        Next::All
+    });
+    if !counted { return None; }
+    // on Windows a % is only text unless it opens a %NAME%
+    let expands: Vec<bool> = users.iter().map(|u| !windows || has_windows_variable(u)).collect();
+    let active = if windows { "%" } else { "$`" };
     for word in words {
-        if needle.is_empty() || word.len() < needle.len() { continue; }
-        let chars: Vec<char> = word.iter().map(|p| p.0).collect();
-        // live[i] = how many characters before i the shell would expand; a match is safe when none fall in it
-        let mut live = Vec::with_capacity(word.len() + 1);
-        live.push(0usize);
-        for &(ch, expandable) in word.iter() {
-            live.push(live[live.len() - 1] + usize::from(expandable && active.contains(ch)));
+        // live[i] = how many characters before byte i the shell would expand; a match is safe when none fall in it
+        let (mut text, mut live) = (String::with_capacity(word.len()), vec![0usize]);
+        for &(ch, expandable) in word {
+            text.push(ch);
+            live.resize(text.len() + 1, live[live.len() - 1] + usize::from(expandable && active.contains(ch)));
         }
-        total += overlapping(&chars, &needle).into_iter()
-            .filter(|&start| live[start + needle.len()] == live[start])
-            .count();
+        let counted = many.search(text.as_bytes(), |index, start| {
+            if !expands[index] || live[start + users[index].len()] == live[start] { counts[index].1 += 1; }
+            Next::All
+        });
+        if !counted { return None; }
     }
-    total
+    Some(counts)
 }
 
 fn has_meta(user: &str, windows: bool) -> bool {
@@ -139,17 +150,6 @@ fn option_words(user: &str) -> Vec<&str> {
     user.split_whitespace().filter(|w| looks_like_option(w)).collect()
 }
 
-fn option_slipped_in(words: &[Word], user: &str) -> bool {
-    let options = option_words(user);
-    if options.is_empty() { return false; }
-    for word in words {
-        let value: String = word.iter().map(|p| p.0).collect();
-        if value == "--" { return false; }
-        if options.contains(&value.as_str()) { return true; }
-    }
-    false
-}
-
 fn describe(user: &str) -> &'static str {
     for (marker, label) in [(";", "command-chaining"), ("&&", "command-chaining"), ("||", "command-chaining"),
                             ("|", "pipe"), ("`", "substitution"), ("$(", "substitution"), ("$", "variable"),
@@ -162,16 +162,21 @@ fn describe(user: &str) -> &'static str {
 
 /// A command line run through a shell (sh -c, or cmd.exe when `windows`).
 pub fn check_shell(command: &str, users: &[&str], windows: bool) -> Option<Finding> {
-    let mut words: Option<Vec<Word>> = None;
-    for user in users {
-        if user.is_empty() || !(has_meta(user, windows) || !option_words(user).is_empty()) { continue; }
-        let raw = count(command, user);
-        if raw == 0 { continue; }
-        let w = words.get_or_insert_with(|| if windows { windows_words(command) } else { posix_words(command) });
-        if has_meta(user, windows) && safe_occurrences(w, user, windows) < raw {
+    let users: Vec<&str> = users.iter().copied()
+        .filter(|u| u.len() <= command.len() && (has_meta(u, windows) || !option_words(u).is_empty())).collect();
+    if users.is_empty() { return None; }
+    let words = if windows { windows_words(command) } else { posix_words(command) };
+    let Some(counts) = occurrences(command, &words, &users, windows) else {
+        return Some(Finding::new("command-injection", "shell", "structure-change"));
+    };
+    // after a bare -- nothing is an option any more
+    let given: HashSet<String> = words.iter().map(|w| w.iter().map(|p| p.0).collect()).take_while(|w: &String| w != "--").collect();
+    for (user, (held, safe)) in users.iter().zip(counts) {
+        if held == 0 { continue; }
+        if has_meta(user, windows) && safe < held {
             return Some(Finding::new("command-injection", "shell", describe(user)));
         }
-        if option_slipped_in(w, user) {
+        if option_words(user).iter().any(|option| given.contains(*option)) {
             return Some(Finding::new("command-injection", "shell", "option-injection"));
         }
     }
@@ -181,13 +186,9 @@ pub fn check_shell(command: &str, users: &[&str], windows: bool) -> Option<Findi
 /// No shell: arguments are data, except an option the user slipped in (git --upload-pack=..., -o file).
 /// The program itself (argv[0]) is not checked.
 pub fn check_argv(argv: &[&str], users: &[&str]) -> Option<Finding> {
-    for arg in argv.iter().skip(1) {
-        if *arg == "--" { break; }
-        if looks_like_option(arg) && users.contains(arg) {
-            return Some(Finding::new("command-injection", "exec", "option-injection"));
-        }
-    }
-    None
+    let options: HashSet<&str> = argv.iter().skip(1).copied().take_while(|arg| *arg != "--").filter(|arg| looks_like_option(arg)).collect();
+    if options.is_empty() || !users.iter().any(|user| options.contains(user)) { return None; }
+    Some(Finding::new("command-injection", "exec", "option-injection"))
 }
 
 #[cfg(test)]
@@ -216,6 +217,17 @@ mod tests {
     fn quote_breakout_is_caught() {
         let user = "x'; id; echo '";
         assert!(check_shell(&format!("echo '{user}'"), &[user], false).is_some());
+    }
+
+    #[test]
+    fn thousands_of_values_do_not_make_it_slow() {
+        let values: Vec<String> = (0..20_000).map(|n| format!("v;{n}")).collect();
+        let users: Vec<&str> = values.iter().map(String::as_str).collect();
+        let command = format!("echo '{}'", values.join("' '"));
+        let started = std::time::Instant::now();
+        assert!(check_shell(&command, &users, false).is_none());
+        assert!(check_shell(&format!("{command} v;19999"), &users, false).is_some());
+        assert!(started.elapsed().as_millis() < 3000, "{:?}", started.elapsed());
     }
 
     #[test]

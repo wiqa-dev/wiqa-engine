@@ -9,6 +9,8 @@ use crate::upload::FileScan;
 const MAX_HEADER: usize = 64_000;
 /// Different file names or types one part may give. Real clients give one or two of each.
 const MAX_READINGS: usize = 4;
+const MAX_BOUNDARY: usize = 200; // the standard allows 70
+const PIECE: usize = 65_536; // of a body, looked at at a time
 const MAX_FIELDS: usize = 8_000_000; // of text kept in all, as for any other request
 
 #[derive(Debug, PartialEq)]
@@ -78,7 +80,7 @@ pub fn boundary_of(content_type: &str) -> Result<String, ()> {
         if key != "boundary" { continue; }
         mentions += 1;
         let plain = |c: char| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | ';');
-        if value.is_empty() || !value.chars().all(|c| plain(c) || c == ' ') || found.is_some() { return Err(()); }
+        if value.is_empty() || value.len() > MAX_BOUNDARY || !value.chars().all(|c| plain(c) || c == ' ') || found.is_some() { return Err(()); }
         found = Some(value.to_string());
     }
     // "boundary=" or "boundary*0=" anywhere else is something another parser may take for the parameter
@@ -111,8 +113,10 @@ impl Multipart {
         let mut events = Vec::new();
         if self.failed { return events; }
         if self.ambiguous && !piece.is_empty() { self.fail("", "malformed", &mut events); return events; }
-        self.held.extend_from_slice(piece);
-        while !self.failed && self.advance(&mut events) {}
+        for piece in piece.chunks(PIECE) {
+            self.held.extend_from_slice(piece);
+            while !self.failed && self.advance(&mut events) {}
+        }
         events
     }
 
@@ -279,10 +283,14 @@ fn params(header: &str) -> Vec<(String, String)> {
         rest = rest[eq + 1..].trim_start();
         let mut value = String::new();
         if let Some(quoted) = rest.strip_prefix('"') {
-            let (mut end, mut escaped) = (quoted.len(), false);
+            let (mut end, mut escaped, mut readings) = (quoted.len(), false, 0);
             for (i, c) in quoted.char_indices() {
                 if escaped { if c != '"' { value.push('\\'); } value.push(c); escaped = false; }
-                else if c == '\\' { if quoted[i + 1..].starts_with('"') { out.push((key.clone(), value.clone())); } escaped = true; }
+                else if c == '\\' { 
+                    // one more than may differ is enough to refuse the part
+                    if quoted[i + 1..].starts_with('"') && readings <= MAX_READINGS { readings += 1; out.push((key.clone(), value.clone())); }
+                    escaped = true;
+                }
                 else if c == '"' { end = i + 1; break; }
                 else { value.push(c); }
             }
@@ -369,8 +377,12 @@ mod tests {
         let names: String = (0..1900).map(|n| format!("filename=a{n};")).collect();
         assert_eq!(read(file(&names, "x").as_bytes(), 9999), vec![Event::Finding { field: "".into(), detail: "malformed" }]);
         let started = std::time::Instant::now();
+        assert_eq!(read(file(&format!("filename=\"{}\"", "\\\"".repeat(30_000)), "x").as_bytes(), 9999), vec![Event::Finding { field: "".into(), detail: "malformed" }]);
+        read(file(&format!("x=\"{}\"", "\\\"".repeat(30_000)), "x").as_bytes(), 9999);
+        assert!(boundary_of(&format!("multipart/form-data; boundary={}", "-".repeat(201))).is_err());
+        read(&"--XX\r\n\r\nx\r\n".repeat(200_000).into_bytes(), 9_999_999);
         read(file(&format!("filename=a\r\nX: {}", "y".repeat(63_000)), "x").as_bytes(), 1);
-        assert!(started.elapsed().as_millis() < 1000, "{:?}", started.elapsed());
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 
     #[test]

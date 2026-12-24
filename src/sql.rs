@@ -4,7 +4,10 @@
 //! expected) or one word.
 //! Bound parameters never put user text in the SQL, so they can never produce a finding.
 
+use std::cell::OnceCell;
+
 use crate::finding::{count, find_all, is_word_char, Finding};
+use crate::many::{Many, Next};
 
 const KEYWORDS: &[&str] = &[
     "or", "and", "not", "union", "select", "insert", "update", "delete", "drop", "exec", "execute", "sleep",
@@ -169,54 +172,91 @@ fn negative_number(sql: &str, tokens: &[Token], first: usize, start: usize, end:
 /// "1,2,3" inside IN (...), and "price,name desc" or "2,1" after ORDER BY, GROUP BY or SELECT: a list of numbers or plain
 /// column names where the statement already holds such a list. One of them alone passes there too, and several say no
 /// more. In IN only numbers do: "id IN (1,id)" is true for every row.
-fn plain_list(sql: &str, tokens: &[Token], first: usize, end: usize) -> bool {
-    let text = |t: &Token| &sql[t.start..t.end];
-    let is_kind = |t: &Token, kinds: &[Kind]| kinds.contains(&t.kind);
-    let (mut words, mut commas) = (false, false);
-    let mut fresh = true; // a value has to come next
-    let mut previous: Option<&Token> = None;
-    for t in tokens[first..].iter().take_while(|t| t.start < end).filter(|t| t.kind != Kind::Ws) {
-        match text(t) {
-            "," if !fresh => { commas = true; fresh = true; }
-            "." if previous.is_some_and(|p| p.kind == Kind::Word && p.end == t.start) => fresh = true,
-            "-" if fresh => {}
-            word if t.kind == Kind::Word && !fresh => {
-                if !["asc", "desc"].iter().any(|w| word.eq_ignore_ascii_case(w)) { return false; }
-            }
-            word if t.kind == Kind::Word => {
-                if KEYWORDS.iter().any(|k| word.eq_ignore_ascii_case(k)) { return false; }
-                words = true;
-                fresh = false;
-            }
-            _ if t.kind == Kind::Number && fresh => fresh = false,
-            _ => return false,
-        }
-        previous = Some(t);
-    }
-    if !commas || fresh { return false; }
-    // what list does it stand in?
-    for (i, t) in tokens[..first].iter().enumerate().rev().take(LIST_READ) {
-        if is_kind(t, &[Kind::Ws, Kind::Number, Kind::QIdent, Kind::Param]) { continue; }
-        let before = |n: usize| tokens[..i].iter().rev().filter(|t| t.kind != Kind::Ws).nth(n).map_or("", text);
-        match text(t) {
-            "," | "." | "-" => {}
-            "(" => return !words && before(0).eq_ignore_ascii_case("in"),
-            word if t.kind == Kind::Word => {
-                if word.eq_ignore_ascii_case("by") { return ["order", "group"].iter().any(|w| before(0).eq_ignore_ascii_case(w)); }
-                if ["select", "distinct"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
-                    // INSERT INTO t (a, b) SELECT ...: another value there fills another column
-                    return !tokens[..i].iter().rev().take(LIST_READ).any(|t| t.kind == Kind::Word && ["into", "insert", "replace"].iter().any(|w| text(t).eq_ignore_ascii_case(w)));
-                }
-                if NO_LIST.iter().any(|w| word.eq_ignore_ascii_case(w)) { return false; }
-            }
-            _ => return false,
-        }
-    }
-    false
+///
+/// Worked out once for every token of a statement, since thousands of values may each stand in it thousands of times.
+struct Lists {
+    /// The list a value that starts at this token stands in.
+    within: Vec<Within>,
+    /// Where a list that starts at this token stops reading like one.
+    fails: Vec<usize>,
+    /// How many commas and how many words stand before this token.
+    commas: Vec<usize>,
+    words: Vec<usize>,
+    /// The last token before this one that is no blank.
+    solid: Vec<Option<usize>>,
 }
 
-/// Tokens read back from a list: a long one that names itself again and again must not take long.
-const LIST_READ: usize = 5_000;
+#[derive(Clone, Copy, PartialEq)]
+enum Within { In, Columns, Nothing }
+
+impl Lists {
+    fn of(sql: &str, tokens: &[Token]) -> Self {
+        let n = tokens.len();
+        let mut lists = Lists { within: vec![Within::Nothing], fails: vec![n; n + 1], commas: vec![0], words: vec![0], solid: vec![None] };
+        let mut inserting = false;
+        for (i, t) in tokens.iter().enumerate() {
+            let text = &sql[t.start..t.end];
+            let before = lists.solid[i].map_or("", |p| &sql[tokens[p].start..tokens[p].end]);
+            lists.within.push(match t.kind {
+                Kind::Ws | Kind::Number | Kind::QIdent | Kind::Param => lists.within[i],
+                Kind::Word => after_word(text, before, inserting).unwrap_or(lists.within[i]),
+                _ if matches!(text, "," | "." | "-") => lists.within[i],
+                _ if text == "(" && before.eq_ignore_ascii_case("in") => Within::In,
+                _ => Within::Nothing,
+            });
+            inserting |= t.kind == Kind::Word && one_of(text, &["into", "insert", "replace"]);
+            lists.commas.push(lists.commas[i] + usize::from(text == ","));
+            lists.words.push(lists.words[i] + usize::from(t.kind == Kind::Word));
+            lists.solid.push(if t.kind == Kind::Ws { lists.solid[i] } else { Some(i) });
+        }
+        // backwards: where reading fails when a value has to come next (fails), and when one has just been read
+        let mut after_value = n;
+        for (i, t) in tokens.iter().enumerate().rev() {
+            let text = &sql[t.start..t.end];
+            let (value_next, value_read) = (lists.fails[i + 1], after_value);
+            if t.kind == Kind::Ws {
+                lists.fails[i] = value_next;
+                continue;
+            }
+            let joined = i > 0 && tokens[i - 1].kind == Kind::Word;
+            lists.fails[i] = match t.kind {
+                Kind::Word if !one_of(text, KEYWORDS) => value_read,
+                Kind::Number => value_read,
+                _ if text == "-" => value_next,
+                _ => i,
+            };
+            after_value = match t.kind {
+                Kind::Word if one_of(text, &["asc", "desc"]) => value_read,
+                _ if text == "," || (text == "." && joined) => value_next,
+                _ => i,
+            };
+        }
+        lists
+    }
+
+    /// Is the text from token `first` to the byte `end` such a list, in a place that holds one?
+    fn holds(&self, sql: &str, tokens: &[Token], first: usize, end: usize) -> bool {
+        let last = tokens.partition_point(|t| t.start < end);
+        let ends_open = self.solid[last].is_none_or(|t| matches!(&sql[tokens[t].start..tokens[t].end], "," | "." | "-"));
+        self.fails[first] >= last && self.commas[last] > self.commas[first] && !ends_open && match self.within[first] {
+            Within::In => self.words[last] == self.words[first],
+            Within::Columns => true,
+            Within::Nothing => false,
+        }
+    }
+}
+
+fn one_of(text: &str, words: &[&str]) -> bool { words.iter().any(|w| text.eq_ignore_ascii_case(w)) }
+
+/// The list that follows a word; None when the word is a part of the list it stands in.
+fn after_word(word: &str, before: &str, inserting: bool) -> Option<Within> {
+    let columns = |yes: bool| Some(if yes { Within::Columns } else { Within::Nothing });
+    if word.eq_ignore_ascii_case("by") { return columns(one_of(before, &["order", "group"])); }
+    // INSERT INTO t (a, b) SELECT ...: another value there fills another column
+    if one_of(word, &["select", "distinct"]) { return columns(!inserting); }
+    if one_of(word, NO_LIST) { return Some(Within::Nothing); }
+    None
+}
 
 /// Words that end the way back to the word a list belongs to: tables, new values and conditions are other lists.
 const NO_LIST: &[&str] = &[
@@ -225,10 +265,11 @@ const NO_LIST: &[&str] = &[
     "exec", "execute", "is",
 ];
 
-fn benign(sql: &str, tokens: &[Token], start: usize, end: usize) -> bool {
+fn benign(sql: &str, tokens: &[Token], lists: &OnceCell<Lists>, start: usize, end: usize) -> bool {
     // tokens are in order and back to back: jump to the first one that reaches past `start`
     let first = tokens.partition_point(|t| t.end <= start);
-    if negative_number(sql, tokens, first, start, end) || plain_list(sql, tokens, first, end) {
+    if negative_number(sql, tokens, first, start, end)
+        || (sql[start..end].contains(',') && lists.get_or_init(|| Lists::of(sql, tokens)).holds(sql, tokens, first, end)) {
         return true;
     }
     let mut overlapping = tokens[first..].iter().take_while(|t| t.start < end).filter(|t| t.kind != Kind::Ws);
@@ -242,19 +283,45 @@ fn benign(sql: &str, tokens: &[Token], start: usize, end: usize) -> bool {
     }
 }
 
+/// Values times characters of SQL up to which each value is looked for by itself, which is quicker for a few.
+const ONE_BY_ONE: usize = 2_000_000;
+
+/// Inside one string, quoted name or comment, so every part of it is too.
+fn enclosed(tokens: &[Token], start: usize, end: usize) -> bool {
+    tokens.get(tokens.partition_point(|t| t.end <= start))
+        .is_some_and(|t| matches!(t.kind, Kind::Str | Kind::QIdent | Kind::Comment) && start > t.start && end < t.end)
+}
+
 /// `dialect` is "mysql"/"mariadb" (backslash escapes inside strings) or anything else.
 pub fn check(sql: &str, users: &[&str], dialect: &str) -> Option<Finding> {
+    let read = || tokenize(sql, matches!(dialect, "mysql" | "mariadb"));
+    let finding = |user: &str| {
+        let location = format!("sql.{}", if dialect.is_empty() { "db" } else { dialect });
+        Some(Finding::new("sql-injection", location, describe(user)))
+    };
+    let lists = OnceCell::new();
+    let users: Vec<&str> = users.iter().copied().filter(|u| !u.is_empty() && u.len() <= sql.len()).collect();
+    if users.len().saturating_mul(sql.len()) > ONE_BY_ONE {
+        let users: Vec<&str> = users.into_iter().filter(|u| meaningful(u)).collect();
+        let (tokens, mut hit) = (read(), None);
+        let searched = Many::new(&users).search(sql.as_bytes(), |index, start| {
+            let end = start + users[index].len();
+            if enclosed(&tokens, start, end) { return Next::Longest; }
+            if benign(sql, &tokens, &lists, start, end) { return Next::All; }
+            hit = Some(index);
+            Next::Stop
+        });
+        // more places than can be looked at: refused, not skipped
+        return hit.or((!searched).then_some(0)).and_then(|index| finding(users[index]));
+    }
     let mut tokens: Option<Vec<Token>> = None;
     for user in users {
-        if user.is_empty() || count(sql, user) == 0 || !meaningful(user) {
+        if count(sql, user) == 0 || !meaningful(user) {
             continue;
         }
-        let toks = tokens.get_or_insert_with(|| tokenize(sql, matches!(dialect, "mysql" | "mariadb")));
-        for start in find_all(sql, user) {
-            if !benign(sql, toks, start, start + user.len()) {
-                let location = format!("sql.{}", if dialect.is_empty() { "db" } else { dialect });
-                return Some(Finding::new("sql-injection", location, describe(user)));
-            }
+        let toks = tokens.get_or_insert_with(read);
+        if find_all(sql, user).into_iter().any(|start| !benign(sql, toks, &lists, start, start + user.len())) {
+            return finding(user);
         }
     }
     None
@@ -301,6 +368,18 @@ mod tests {
         let sql = format!("SELECT * FROM t WHERE a = '{user}'");
         assert!(check(&sql, &[user], "mysql").is_none());
         assert!(check(&sql, &[user], "sqlite").is_some());
+    }
+
+    #[test]
+    fn thousands_of_values_are_judged_as_one_is() {
+        let notes: Vec<String> = (0..20_000).map(|n| format!("it's; {n}")).collect();
+        let rows: String = notes.iter().map(|n| format!("('{}'),", n.replace('\'', "\\'"))).collect();
+        let mut users: Vec<&str> = notes.iter().map(String::as_str).collect();
+        let started = std::time::Instant::now();
+        assert!(check(&format!("INSERT INTO t (a) VALUES {rows}('x')"), &users, "mysql").is_none());
+        users.push("x') OR ('a'='a");
+        assert!(check(&format!("INSERT INTO t (a) VALUES {rows}('x') OR ('a'='a')"), &users, "mysql").is_some());
+        assert!(started.elapsed().as_millis() < 3000, "{:?}", started.elapsed());
     }
 
     #[test]
