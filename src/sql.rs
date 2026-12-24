@@ -175,6 +175,8 @@ fn benign(sql: &str, tokens: &[Token], start: usize, end: usize) -> bool {
     let mut overlapping = tokens[first..].iter().take_while(|t| t.start < end).filter(|t| t.kind != Kind::Ws);
     let (Some(token), None) = (overlapping.next(), overlapping.next()) else { return false };
     match token.kind {
+        // a whole quoted name ("a-b", as regtype prints it) is one name, like a bare word
+        Kind::QIdent if start == token.start && end == token.end => end - start > 2,
         Kind::Str | Kind::QIdent | Kind::Comment => start > token.start && end < token.end,
         Kind::Number | Kind::Word => true,
         _ => false,
