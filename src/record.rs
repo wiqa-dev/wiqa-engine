@@ -30,7 +30,7 @@ pub struct Record {
     pub selected: String,
 }
 
-/// p<index> positional parameter | n<token> named parameter | l<text> literal as written
+/// p<index> positional parameter | n<token> named parameter | l<text> literal as written; then \x1f<type> inside a CAST
 #[derive(Clone)]
 pub struct Value(pub String);
 
@@ -59,7 +59,60 @@ impl<'a> Reader<'a> {
     }
     fn column(&self, i: usize) -> Option<(usize, Column)> {
         let (next, last) = self.name(i)?;
-        Some((next, Column { of: (last > i).then(|| plain(self.text(last - 2))), name: self.text(last).to_string() }))
+        Some((next, Column::bare((last > i).then(|| plain(self.text(last - 2))), self.text(last))))
+    }
+    /// The type written from i on: text, varchar(20), double precision. (position after it, as written)
+    fn a_type(&self, i: usize) -> Option<(usize, String)> {
+        let mut next = i;
+        while next < i + 3 && self.tokens.get(next).is_some_and(|t| t.kind == Kind::Word)
+            && !self.is_any(next, &["and", "or", "xor", "in", "between", "is", "not", "like"]) { next += 1; }
+        if next == i { return None; }
+        let mut written = (i..next).map(|i| self.text(i)).collect::<Vec<_>>().join(" ");
+        if self.is(next, "(") {
+            let close = closes(self, next).filter(|&close| close <= next + 4)?;
+            if !(next + 1..close).all(|i| self.is(i, ",") || self.tokens[i].kind == Kind::Number) { return None; }
+            written += &self.written(next, close + 1);
+            next = close + 1;
+        }
+        Some((next, written))
+    }
+    /// A column, also as CAST(column AS type) or column::type.
+    fn column_read(&self, i: usize) -> Option<(usize, Column)> {
+        if self.is(i, "cast") && self.is(i + 1, "(") {
+            let (next, column) = self.column(i + 2)?;
+            if !self.is(next, "as") { return None; }
+            let (end, cast) = self.a_type(next + 1)?;
+            return self.is(end, ")").then_some((end + 1, Column { cast, ..column }));
+        }
+        let (next, column) = self.column(i)?;
+        if !self.is(next, ":") { return Some((next, column)); }
+        if self.is(next + 1, ":") {
+            let (end, cast) = self.a_type(next + 2)?;
+            return Some((end, Column { cast, ..column }));
+        }
+        // "::text" is read as ":" and the parameter ":text"
+        let first = self.tokens.get(next + 1).filter(|t| t.kind == Kind::Param).and_then(|_| self.text(next + 1).strip_prefix(':'))?;
+        let (end, more) = match self.a_type(next + 2) {
+            Some((end, more)) => (end, format!(" {more}")),
+            None if self.is(next + 2, "(") => {
+                let close = closes(self, next + 2).filter(|&close| close <= next + 6)?;
+                if !(next + 3..close).all(|i| self.is(i, ",") || self.tokens[i].kind == Kind::Number) { return None; }
+                (close + 1, self.written(next + 2, close + 1))
+            }
+            None => (next + 2, String::new()),
+        };
+        Some((end, Column { cast: format!("{first}{more}"), ..column }))
+    }
+    /// A value, also as CAST(value AS type): the type then follows it after \x1f.
+    fn value_read(&self, i: usize) -> Option<(usize, Value)> {
+        if !(self.is(i, "cast") && self.is(i + 1, "(")) { return Some((i + 1, self.value(i)?)); }
+        let value = self.value(i + 2)?;
+        // CAST($1::text AS integer): "::text" is read as ":" and the parameter ":text"
+        let first = self.is(i + 3, ":") && self.tokens.get(i + 4).is_some_and(|t| t.kind == Kind::Param || self.is(i + 4, ":"));
+        let after = if first { self.at_top(i + 5, i + 12, &["as"])? } else { i + 3 };
+        if !self.is(after, "as") { return None; }
+        let (end, cast) = self.a_type(after + 1)?;
+        self.is(end, ")").then(|| (end + 1, Value(format!("{}\x1f{cast}", value.0))))
     }
     /// The first of these words between from and to that stands outside parentheses.
     fn at_top(&self, from: usize, to: usize, words: &[&str]) -> Option<usize> {
@@ -82,7 +135,7 @@ impl<'a> Reader<'a> {
                 None => Some(Value(format!("n{text}"))),
             },
             Kind::Number => Some(Value(format!("l{text}"))),
-            Kind::Str if !text.contains(['\n', '\t', '\\']) => Some(Value(format!("l{text}"))),
+            Kind::Str if !text.contains(['\n', '\t', '\\', '\x1f']) => Some(Value(format!("l{text}"))),
             _ => None,
         }
     }
@@ -99,11 +152,14 @@ pub fn plain(name: &str) -> String {
     name.trim_matches(['"', '`', '[', ']']).to_lowercase()
 }
 
+/// The marks around what only MySQL runs: /*!50000 ... */
+fn is_mark(text: &str, kind: Kind) -> bool { kind == Kind::Op && (text == "*/" || text.starts_with("/*")) }
+
 /// The records a statement names in `table` (its plain lower-case name), one per place the table stands: the statement's own
 /// table, a joined one, one inside WITH or a subquery that hands its rows on.
 pub fn of(sql: &str, dialect: &str, table: &str) -> Vec<Record> {
-    let tokens: Vec<Token> = tokenize(sql, matches!(dialect, "mysql" | "mariadb")).into_iter()
-        .filter(|t| !matches!(t.kind, Kind::Ws | Kind::Comment)).collect();
+    let tokens: Vec<Token> = tokenize(sql, dialect).into_iter()
+        .filter(|t| !matches!(t.kind, Kind::Ws | Kind::Comment) && !is_mark(&sql[t.start..t.end], t.kind)).collect();
     let ordinals = tokens.iter().scan(0, |seen, t| {
         let before = *seen;
         if t.kind == Kind::Param && matches!(&sql[t.start..t.end], "?" | "%s") { *seen += 1; }
@@ -175,7 +231,10 @@ fn handed_back(r: &Reader, parts: &[Part], part: usize, depth: usize) -> Vec<(Co
         known.extend(reader.equal.iter().cloned());
         if !reader.turned { known.extend(reader.joins.iter().filter(|j| !j.outer).flat_map(|j| j.equal.iter().cloned())); }
         for (column, values) in known {
-            let mut add = |c: &Column| if ours(c) { found.extend(columns.behind(&c.name).map(|own| (own, values.clone()))); };
+            let cast = &column.cast;
+            let mut add = |c: &Column| if ours(c) {
+                found.extend(columns.behind(&c.name).map(|own| (Column { cast: cast.clone(), ..own }, values.clone())));
+            };
             add(&column);
             for (a, b) in &reader.same {
                 if a.is(&column) { add(b); }
@@ -310,8 +369,13 @@ fn arms(r: &Reader, from: usize, to: usize, open: Option<usize>, found: &mut Vec
 }
 
 /// A column as written, with the table or alias before it.
+/// cast: the type it is read as, CAST(id AS text) or id::text.
 #[derive(Clone)]
-struct Column { of: Option<String>, name: String }
+struct Column { of: Option<String>, name: String, cast: String }
+
+impl Column {
+    fn bare(of: Option<String>, name: &str) -> Column { Column { of, name: name.to_string(), cast: String::new() } }
+}
 
 /// A table in FROM or JOIN: what it may be called, and which ON belongs to it.
 struct Source { table: String, written: String, alias: Option<String>, join: Option<usize>, at: usize }
@@ -332,7 +396,7 @@ impl Columns {
     fn behind(&self, name: &str) -> Option<Column> {
         match self.named.get(&plain(name)) {
             Some(column) => column.clone(),
-            None => self.star.as_ref().map(|of| Column { of: of.clone(), name: name.to_string() }),
+            None => self.star.as_ref().map(|of| Column::bare(of.clone(), name)),
         }
     }
 }
@@ -353,6 +417,8 @@ struct Part {
     joins: Vec<Join>,
     filter: std::ops::Range<usize>,
     equal: Vec<(Column, Vec<Value>)>,
+    /// Conditions in the arms of an OR: the rows they name are among those returned.
+    either: Vec<(Column, Vec<Value>)>,
     /// Columns that hold the same value: o.id = i.order_id
     same: Vec<(Column, Column)>,
     /// RIGHT or FULL JOIN: an ON then says nothing about the rows of the tables before it.
@@ -384,7 +450,7 @@ fn part(r: &Reader, from: usize, to: usize) -> Option<Part> {
     let tables = first..r.at_top(first, to, &["where", "set", "order", "group", "limit", "returning", "for", "having",
         "offset", "window", "fetch"]).unwrap_or(to);
     let named = filter.clone().filter(|&i| r.is_name(i)).collect();
-    let mut part = Part { from, to, tables, goes_to: GoesTo::Answer, named, verb, selected, sources: Vec::new(), several: false, joins: Vec::new(), filter, equal: Vec::new(),
+    let mut part = Part { from, to, tables, goes_to: GoesTo::Answer, named, verb, selected, sources: Vec::new(), several: false, joins: Vec::new(), filter, equal: Vec::new(), either: Vec::new(),
         same: Vec::new(), turned: false };
     part.read_from(r, part.tables.start, part.tables.end);
     if verb != "select" {
@@ -397,6 +463,9 @@ fn part(r: &Reader, from: usize, to: usize) -> Option<Part> {
     }
     let (from, to) = (part.filter.start, part.filter.end);
     part.equal = part.equalities(r, from, to);
+    if deepest(r, from, to) <= MAX_LEVELS {
+        arms_of_or(r, from, to, &mut |from, to| part.either.extend(equality(r, from, to)));
+    }
     Some(part)
 }
 
@@ -507,8 +576,10 @@ impl Part {
                 if let Some(of) = &other.of { equals.entry((of, plain(&other.name))).or_default().push(&mine.name); }
             }
             let mut conditions = Vec::new();
-            for (column, values) in &known {
-                let mut add = |name: &str| conditions.push((name.to_string(), values.iter().map(|v| Value(v.0.clone())).collect()));
+            let either = known.len();
+            known.extend(&self.either);
+            for (n, (column, values)) in known.iter().enumerate() {
+                let mut add = |name: &str| conditions.push((as_read(name, &column.cast, n >= either), values.iter().map(|v| Value(v.0.clone())).collect()));
                 if ours(column) || using.contains(&plain(&column.name)) { add(&column.name); continue; }
                 let Some(of) = &column.of else { continue };
                 for mine in equals.get(&(of.as_str(), plain(&column.name))).into_iter().flatten() { add(mine); }
@@ -554,7 +625,18 @@ fn deepest(r: &Reader, from: usize, to: usize) -> usize {
 }
 
 /// Calls `each` for every condition joined by AND between from and to, inside plain parentheses too.
-fn all_of(r: &Reader, from: usize, to: usize, each: &mut impl FnMut(usize, usize)) {
+fn all_of(r: &Reader, from: usize, to: usize, each: &mut dyn FnMut(usize, usize)) {
+    all_of_parts(r, from, to, &mut |start, end| {
+        if r.is(start, "(") && end > start + 1 && closes(r, start) == Some(end - 1) {
+            all_of(r, start + 1, end - 1, each);
+        } else {
+            each(start, end);
+        }
+    });
+}
+
+/// The same, with parentheses left as they are.
+fn all_of_parts(r: &Reader, from: usize, to: usize, each: &mut dyn FnMut(usize, usize)) {
     let mut depth = 0i32;
     let mut between = false;
     let mut cuts = vec![from];
@@ -570,11 +652,7 @@ fn all_of(r: &Reader, from: usize, to: usize, each: &mut impl FnMut(usize, usize
     }
     for (n, &start) in cuts.iter().enumerate() {
         let end = cuts.get(n + 1).map_or(to, |next| next - 1);
-        if r.is(start, "(") && end > start + 1 && closes(r, start) == Some(end - 1) {
-            all_of(r, start + 1, end - 1, each);
-        } else {
-            each(start, end);
-        }
+        each(start, end);
     }
 }
 
@@ -591,10 +669,11 @@ fn closing(r: &Reader) -> Vec<Option<usize>> {
     found
 }
 
-/// column = value, value = column, column IN (values); a cast after the value ("$1::int") is fine.
+/// column = value, value = column, column IN (values), column BETWEEN value AND value (both ends are among the rows); a cast
+/// after the value ("$1::int") is fine.
 fn equality(r: &Reader, from: usize, to: usize) -> Option<(Column, Vec<Value>)> {
     let ends = |i: usize| i == to || (r.is(i, ":") && r.is(i + 1, ":")) || (r.is(i, ":") && r.tokens.get(i + 1).is_some_and(|t| t.kind == Kind::Param));
-    if let Some((next, name)) = r.column(from) {
+    if let Some((next, name)) = r.column_read(from) {
         if r.is(next, "=") {
             let at = if r.is(next + 1, "=") { next + 2 } else { next + 1 };
             // PostgreSQL: id = ANY($1), the whole list in one parameter
@@ -603,27 +682,65 @@ fn equality(r: &Reader, from: usize, to: usize) -> Option<(Column, Vec<Value>)> 
                 return (r.is(to - 1, ")") && closes(r, at + 1) == Some(to - 1) && (to - 1 == at + 3 || ends(at + 3)))
                     .then(|| (name, vec![value]));
             }
-            let value = r.value(at)?;
-            return ends(at + 1).then(|| (name, vec![value]));
+            let (after, value) = r.value_read(at)?;
+            return ends(after).then(|| (name, vec![value]));
+        }
+        if r.is(next, "between") {
+            let and = r.at_top(next + 1, to, &["and"])?;
+            let ((low_end, low), (high_end, high)) = (r.value_read(next + 1)?, r.value_read(and + 1)?);
+            let cast = |i: usize, end: usize| i == end || (r.is(i, ":") && r.is(i + 1, ":"));
+            return (cast(low_end, and) && cast(high_end, to)).then(|| (name, vec![low, high]));
         }
         if r.is(next, "in") && r.is(next + 1, "(") {
             let mut values = Vec::new();
             let mut i = next + 2;
             while i < to {
-                values.push(r.value(i)?);
-                i += 1;
+                let (after, value) = r.value_read(i)?;
+                values.push(value);
+                i = after;
                 if r.is(i, ":") { while i < to && !r.is(i, ",") && !r.is(i, ")") { i += 1; } }
                 if r.is(i, ")") { return (i + 1 == to).then_some((name, values)); }
                 if !r.is(i, ",") { return None; }
                 i += 1;
             }
         }
-        return None;
+        if !r.is(from, "cast") { return None; }
     }
-    let value = r.value(from)?;
-    if !r.is(from + 1, "=") { return None; }
-    let (next, name) = r.column(from + 2)?;
+    let (next, value) = r.value_read(from)?;
+    if !r.is(next, "=") { return None; }
+    let (next, name) = r.column_read(next + 1)?;
     (next == to).then(|| (name, vec![value]))
+}
+
+/// WHERE id = $1 OR slug = $2: each arm of an OR brings its rows, whatever the others say. Calls `each` for the conditions in them.
+fn arms_of_or(r: &Reader, from: usize, to: usize, each: &mut dyn FnMut(usize, usize)) {
+    let mut starts = vec![from];
+    let mut at = from;
+    while let Some(or) = r.at_top(at, to, &["or", "xor", "|"]) {
+        if !r.is(or, "or") { return; }
+        starts.push(or + 1);
+        at = or + 1;
+    }
+    if starts.len() > 1 {
+        for (n, &start) in starts.iter().enumerate() {
+            let end = starts.get(n + 1).map_or(to, |next| next - 1);
+            all_of(r, start, end, each);
+            arms_of_or(r, start, end, each);
+        }
+        return;
+    }
+    all_of_parts(r, from, to, &mut |start, end| {
+        if r.is(start, "(") && end > start + 1 && closes(r, start) == Some(end - 1) { arms_of_or(r, start + 1, end - 1, each); }
+    });
+}
+
+/// A condition's column for the host: the name, then \x1f and the type it is cast to, then \x1f and "or" in an arm of an OR.
+fn as_read(name: &str, cast: &str, either: bool) -> String {
+    match (cast, either) {
+        ("", false) => name.to_string(),
+        (cast, false) => format!("{name}\x1f{cast}"),
+        (cast, true) => format!("{name}\x1f{cast}\x1for"),
+    }
 }
 
 /// For the host: "verb\ttable\tmentioned,...\n" then "column\tvalue\tvalue" per condition, then what was selected.
@@ -659,14 +776,14 @@ mod tests {
             ("DELETE FROM shop.orders WHERE id IN (%s, %s)", "delete shop.orders id=p0|p1"),
             ("DELETE FROM orders WHERE ((id = 5) AND (a > 3))", "delete orders id=l5"),
             ("SELECT * FROM orders WHERE id = '5' ORDER BY id LIMIT 1;", "select orders id=l'5'"),
-            ("SELECT * FROM orders WHERE id = $1::int AND a BETWEEN 1 AND 2", "select orders id=p0"),
+            ("SELECT * FROM orders WHERE id = $1::int AND a BETWEEN 1 AND 2", "select orders id=p0 a=l1|l2"),
             ("DELETE FROM orders WHERE id = ANY($1::int[])", "delete orders id=p0"),
             ("DELETE FROM orders WHERE id = ANY($1)", "delete orders id=p0"),
             ("SELECT * FROM orders WHERE id = :id", "select orders id=n:id"),
             ("SELECT * FROM orders WHERE $1 = id", "select orders id=p0"),
             ("SELECT * FROM orders AS o JOIN c ON c.id = o.c WHERE o.id = $1 AND c.id = $2", "select orders id=p0 c=p1"),
             // not certain: nothing
-            ("SELECT * FROM orders WHERE id = $1 OR a = 1", "select orders "),
+            ("SELECT * FROM orders WHERE id = $1 OR a = 1", "select orders id\x1f\x1for=p0 a\x1f\x1for=l1"),
             ("SELECT * FROM orders WHERE NOT id = $1", "select orders "),
             ("SELECT * FROM orders WHERE id = $1 + 1", "select orders "),
             ("SELECT * FROM orders o JOIN c ON c.id = o.c WHERE id = $1", "select orders "),
@@ -679,6 +796,40 @@ mod tests {
             assert_eq!(shown(sql), want, "{sql}");
         }
         assert_eq!(of("SELECT t FROM orders WHERE id = 1 AND \"OwnerId\" = 2", "", "orders")[0].mentioned, ["id", "and", "ownerid"]);
+    }
+
+    #[test]
+    fn a_record_named_in_other_ways() {
+        let shown = |sql: &str| shown(sql).replace('\x1f', "~");
+        for (sql, want) in [
+            ("SELECT * FROM orders WHERE CAST(id AS text) = $1", "select orders id~text=p0"),
+            ("SELECT * FROM orders o WHERE $1 = CAST(o.id AS varchar(20)) AND a = 1", "select orders id~varchar(20)=p0 a=l1"),
+            ("DELETE FROM orders WHERE id::text = $1::text", "delete orders id~text=p0"),
+            ("SELECT * FROM orders WHERE id::varchar(20) = $1", "select orders id~varchar(20)=p0"),
+            ("SELECT * FROM orders WHERE id::character varying IN ($1, $2)", "select orders id~character varying=p0|p1"),
+            ("SELECT * FROM orders WHERE id = CAST($1 AS integer)", "select orders id=p0~integer"),
+            ("SELECT * FROM orders WHERE id = CAST($1::text AS integer)", "select orders id=p0~integer"),
+            ("SELECT * FROM orders WHERE id = CAST($1::varchar(20) AS integer) AND a = 1", "select orders id=p0~integer a=l1"),
+            ("SELECT * FROM orders WHERE id IN (CAST(? AS signed), ?)", "select orders id=p0~signed|p1"),
+            ("SELECT * FROM orders WHERE id BETWEEN $1 AND $2 AND a = $3", "select orders id=p0|p1 a=p2"),
+            ("SELECT * FROM (SELECT * FROM orders) t WHERE CAST(t.id AS text) = $1", "select orders id~text=p0"),
+            ("SELECT * FROM orders WHERE id = $1 OR ref = $2", "select orders id~~or=p0 ref~~or=p1"),
+            ("SELECT * FROM orders WHERE a = 1 AND (id = $1 OR (id = $2 AND b = 2))", "select orders a=l1 id~~or=p0 id~~or=p1 b~~or=l2"),
+            ("SELECT * FROM orders WHERE a = 1 OR id::text = $1", "select orders a~~or=l1 id~text~or=p0"),
+            ("SELECT * FROM orders WHERE (id = $1 OR $1 IS NULL)", "select orders id~~or=p0"),
+            // not certain: nothing
+            ("SELECT * FROM orders WHERE NOT (id = $1 OR a = 1)", "select orders "),
+            ("SELECT * FROM orders WHERE id NOT BETWEEN $1 AND $2", "select orders "),
+            ("SELECT * FROM orders WHERE id = $1 XOR a = 1", "select orders "),
+            ("SELECT * FROM orders WHERE id > $1 AND id < $2", "select orders "),
+            ("SELECT * FROM orders WHERE CAST(id + 1 AS text) = $1", "select orders "),
+            ("SELECT * FROM orders WHERE CAST(id AS text) || 'x' = $1", "select orders "),
+        ] { assert_eq!(shown(sql), want, "{sql}"); }
+        for sql in ["SELECT * FROM orders WHERE id = ? /*! FOR UPDATE */", "SELECT /*!40001 SQL_NO_CACHE */ * FROM orders WHERE id = ?",
+                    "SELECT * FROM orders WHERE /*M!100100 id = ? */", "SELECT * FROM orders WHERE id = ? /* note */"] {
+            let found = of(sql, "mysql", "orders");
+            assert_eq!(found.iter().flat_map(|r| &r.conditions).map(|(c, v)| format!("{c}={}", v[0].0)).collect::<Vec<_>>(), ["id=p0"], "{sql}");
+        }
     }
 
     #[test]
@@ -721,7 +872,7 @@ mod tests {
             // not certain, not read, or not written: nothing
             ("SELECT * FROM orders o LEFT JOIN items i ON o.id = $1", "-"),
             ("SELECT * FROM orders o RIGHT JOIN items i ON o.id = $1 WHERE i.a = 1", "select orders "),
-            ("SELECT * FROM items i JOIN orders o ON o.id = i.order_id WHERE i.order_id = $1 OR i.b = 2", "select orders "),
+            ("SELECT * FROM items i JOIN orders o ON o.id = i.order_id WHERE i.order_id = $1 OR i.b = 2", "select orders id\x1f\x1for=p0"),
             ("SELECT * FROM items i JOIN orders o ON o.id > i.order_id WHERE i.order_id = $1", "select orders "),
             ("SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM orders WHERE id = $1)", "-"),
             ("SELECT * FROM items WHERE order_id IN (SELECT id FROM orders WHERE id = $1)", "-"),
