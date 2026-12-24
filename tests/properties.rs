@@ -86,7 +86,7 @@ fn exercise_public_api(text: &str, bytes: &[u8], rng: &mut Rng) {
     let _ = path::suspects(&users);
     let _ = path::check(text, &suspects);
     let _ = record::plain(text);
-    if let Some(record) = record::of(text, "sqlite") { let _ = record::encode(&record); }
+    for record in record::of(text, "sqlite", "t") { let _ = record::encode(&record); }
     let _ = shell::looks_like_option(text);
     let _ = shell::check_shell(text, &users, false);
     let _ = shell::check_shell(text, &users, true);
@@ -356,7 +356,7 @@ fn hostile_inputs_scale_with_size() {
             || { let a = vec!["<".repeat(sizes[1])]; let r: Vec<&str> = a.iter().map(String::as_str).collect(); dispatch(op, &r); });
     }
 
-    let record_args = |size: usize| vec![format!("SELECT * FROM t WHERE id = 1 AND {}", "x = 2 AND ".repeat(size)), "sqlite".into()];
+    let record_args = |size: usize| vec![format!("SELECT * FROM t WHERE id = 1 AND {}", "x = 2 AND ".repeat(size)), "sqlite".into(), "t".into()];
     growth(seed, "dispatch record", || { let a = record_args(sizes[0]); let r: Vec<&str> = a.iter().map(String::as_str).collect(); dispatch(OP_RECORD, &r); },
         || { let a = record_args(sizes[1]); let r: Vec<&str> = a.iter().map(String::as_str).collect(); dispatch(OP_RECORD, &r); });
 

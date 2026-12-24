@@ -1,10 +1,12 @@
 //! Which record does a SQL statement name? "UPDATE orders SET ... WHERE id = $2" names the order whose id is
 //! the second parameter. The host looks up who owns it before the statement runs.
 //!
-//! Only what can be told for certain: one statement on a table that is not a subquery, and conditions that
-//! every row must meet (joined by AND). Anything else gives nothing, and nothing is then checked.
+//! Only what can be told for certain: conditions that every row must meet (joined by AND), and columns an ON makes
+//! equal to them (JOIN orders o ON o.id = i.order_id WHERE i.order_id = $1). Anything else gives nothing, and
+//! nothing is then checked.
 
 use crate::sql::{tokenize, Kind, Token};
+use std::collections::BTreeSet;
 
 /// Words that end a WHERE.
 const AFTER_WHERE: &[&str] = &["order", "group", "limit", "returning", "for", "having", "offset", "union", "intersect",
@@ -19,7 +21,8 @@ pub struct Record {
     pub verb: &'static str,
     /// As written, quotes and schema included.
     pub table: String,
-    /// Columns the WHERE mentions anywhere.
+    /// Columns named by the conditions these rows have to meet, here and where the rows are handed on to. The owner among them
+    /// is the app's own check.
     pub mentioned: Vec<String>,
     /// Column as written, and the values it must equal (one, or an IN list).
     pub conditions: Vec<(String, Vec<Value>)>,
@@ -31,7 +34,8 @@ pub struct Record {
 pub struct Value(pub String);
 
 /// ordinals: for each token, how many positional parameters stand before it.
-struct Reader<'a> { sql: &'a str, tokens: Vec<Token>, ordinals: Vec<usize> }
+/// closing: for each "(" that is closed, where.
+struct Reader<'a> { sql: &'a str, tokens: Vec<Token>, ordinals: Vec<usize>, closing: Vec<Option<usize>> }
 
 impl<'a> Reader<'a> {
     fn text(&self, i: usize) -> &'a str {
@@ -51,6 +55,19 @@ impl<'a> Reader<'a> {
         let mut last = i;
         while self.is(last + 1, ".") && self.is_name(last + 2) { last += 2; }
         Some((last + 1, last))
+    }
+    fn column(&self, i: usize) -> Option<(usize, Column)> {
+        let (next, last) = self.name(i)?;
+        Some((next, Column { of: (last > i).then(|| plain(self.text(last - 2))), name: self.text(last).to_string() }))
+    }
+    /// The first of these words between from and to that stands outside parentheses.
+    fn at_top(&self, from: usize, to: usize, words: &[&str]) -> Option<usize> {
+        let mut depth = 0i32;
+        (from..to).find(|&i| {
+            if self.is(i, "(") { depth += 1; }
+            if self.is(i, ")") { depth -= 1; }
+            depth == 0 && self.is_any(i, words)
+        })
     }
     fn written(&self, from: usize, to: usize) -> String { (from..to).map(|i| self.text(i)).collect() }
 
@@ -74,7 +91,9 @@ pub fn plain(name: &str) -> String {
     name.trim_matches(['"', '`', '[', ']']).to_lowercase()
 }
 
-pub fn of(sql: &str, dialect: &str) -> Option<Record> {
+/// The records a statement names in `table` (its plain lower-case name), one per place the table stands: the statement's own
+/// table, a joined one, one inside WITH or a subquery that hands its rows on.
+pub fn of(sql: &str, dialect: &str, table: &str) -> Vec<Record> {
     let tokens: Vec<Token> = tokenize(sql, matches!(dialect, "mysql" | "mariadb")).into_iter()
         .filter(|t| !matches!(t.kind, Kind::Ws | Kind::Comment)).collect();
     let ordinals = tokens.iter().scan(0, |seen, t| {
@@ -82,54 +101,346 @@ pub fn of(sql: &str, dialect: &str) -> Option<Record> {
         if t.kind == Kind::Param && matches!(&sql[t.start..t.end], "?" | "%s") { *seen += 1; }
         Some(before)
     }).collect();
-    let mut r = Reader { sql, tokens, ordinals };
+    let mut r = Reader { sql, tokens, ordinals, closing: Vec::new() };
     while r.is(r.tokens.len().wrapping_sub(1), ";") { r.tokens.pop(); }
-    if (0..r.tokens.len()).any(|i| r.is(i, ";")) { return None; }
+    if (0..r.tokens.len()).any(|i| r.is(i, ";")) { return Vec::new(); }
+    r.closing = closing(&r);
 
-    let (verb, table_at, selected) = if r.is(0, "update") {
-        ("update", if r.is(1, "only") { 2 } else { 1 }, String::new())
-    } else if r.is(0, "delete") && r.is(1, "from") {
-        ("delete", if r.is(2, "only") { 3 } else { 2 }, String::new())
-    } else if r.is(0, "select") {
-        let mut depth = 0i32;
-        let from = (1..r.tokens.len()).find(|&i| {
-            if r.is(i, "(") { depth += 1; }
-            if r.is(i, ")") { depth -= 1; }
-            depth == 0 && r.is(i, "from")
-        })?;
-        ("select", from + 1, sql[r.tokens[1].start..r.tokens[from].start].to_string())
+    // WITH orders AS (...) SELECT ... FROM orders: the name is no table here
+    if r.is(0, "with") && (1..r.tokens.len()).any(|i| r.is_name(i) && plain(r.text(i)) == table && defines(&r, i)) { return Vec::new(); }
+
+    let mut parts: Vec<Part> = Vec::new();
+    for block in blocks(&r) {
+        let Some(mut part) = part(&r, block.from, block.to) else { continue };
+        if let Some(open) = block.open {
+            // the innermost part around it; an outer block always comes before the ones inside it
+            let around = (0..parts.len()).rev().filter(|&p| parts[p].from < open && open < parts[p].to).max_by_key(|&p| parts[p].from);
+            part.goes_to = match around {
+                // WHERE id IN (SELECT x FROM (SELECT ...) t): decides which rows, is not returned
+                Some(p) if parts[p].filter.contains(&open) => continue,
+                Some(p) if parts[p].tables.contains(&open) => GoesTo::Part(p, open),
+                Some(_) => GoesTo::Nowhere,
+                None => named(&r, open).map_or(GoesTo::Nowhere, GoesTo::Name),
+            };
+        }
+        parts.push(part);
+    }
+    let mut checks = Checks { r: &r, parts: &parts, after: vec![Known::No; parts.len()] };
+    (0..parts.len()).filter(|&p| parts[p].sources.iter().any(|s| s.table == table)).flat_map(|p| {
+        let mut outside = checks.after(p);
+        outside.extend(checks.beside(p));
+        parts[p].records(&r, table, &outside)
+    }).take(MAX_BLOCKS).collect()
+}
+
+/// name [(columns)] AS [NOT] [MATERIALIZED] (
+fn defines(r: &Reader, name: usize) -> bool {
+    let at = if r.is(name + 1, "(") { closes(r, name + 1).map_or(name + 1, |close| close + 1) } else { name + 1 };
+    r.is(at, "as") && (r.is(at + 1, "(") || r.is_any(at + 1, &["not", "materialized"]))
+}
+
+/// The name WITH gives to the parenthesis at open.
+fn named(r: &Reader, open: usize) -> Option<String> {
+    let mut at = open.checked_sub(1)?;
+    while r.is_any(at, &["not", "materialized"]) { at = at.checked_sub(1)?; }
+    if !r.is(at, "as") { return None; }
+    at = at.checked_sub(1)?;
+    if r.is(at, ")") { at = r.closing.iter().position(|&close| close == Some(at))?.checked_sub(1)?; }
+    r.is_name(at).then(|| plain(r.text(at)))
+}
+
+/// What a part's rows are checked by outside of the part itself.
+struct Checks<'a> { r: &'a Reader<'a>, parts: &'a [Part], after: Vec<Known> }
+#[derive(Clone)]
+enum Known { No, Looking, Yes(BTreeSet<String>) }
+
+impl Checks<'_> {
+    fn names(&self, tokens: Vec<usize>) -> BTreeSet<String> { tokens.into_iter().map(|i| plain(self.r.text(i))).collect() }
+
+    /// Names in the conditions the rows of a part have to meet after they left it:
+    /// SELECT ... FROM (SELECT ... WHERE id = $1) o WHERE o.owner_id = $2
+    fn after(&mut self, part: usize) -> BTreeSet<String> {
+        if let Known::Yes(names) = &self.after[part] { return names.clone(); }
+        self.after[part] = Known::Looking;
+        let parts = self.parts;
+        let names = match &parts[part].goes_to {
+            GoesTo::Answer | GoesTo::Nowhere => BTreeSet::new(),
+            GoesTo::Part(to, open) => {
+                let own: Vec<usize> = (0..parts[*to].joins.len()).filter(|&j| parts[*to].joins[j].item.contains(open)).collect();
+                self.met_in(*to, &own)
+            }
+            GoesTo::Name(name) => {
+                let readers: Vec<usize> = (0..parts.len()).filter(|&p| parts[p].sources.iter().any(|s| s.table == *name)).collect();
+                // one that only gives a value to another one leaves none of that one's rows out
+                let giving = |p: &usize| !matches!(parts[*p].goes_to, GoesTo::Nowhere);
+                let some = readers.iter().any(giving);
+                let mut all: Option<BTreeSet<String>> = None;
+                for p in readers.into_iter().filter(|p| !some || giving(p)) {
+                    if matches!(self.after[p], Known::Looking) { continue; } // WITH RECURSIVE
+                    let own: Vec<usize> = parts[p].sources.iter().filter(|s| s.table == *name).filter_map(|s| s.join).collect();
+                    let names = self.met_in(p, &own);
+                    all = Some(match all { Some(all) => all.intersection(&names).cloned().collect(), None => names });
+                }
+                all.unwrap_or_default()
+            }
+        };
+        self.after[part] = Known::Yes(names.clone());
+        names
+    }
+
+    fn met_in(&mut self, part: usize, own: &[usize]) -> BTreeSet<String> {
+        let mut names = self.names(self.parts[part].checks(own));
+        names.extend(self.beside(part));
+        if !matches!(self.after[part], Known::Looking) { names.extend(self.after(part)); }
+        names
+    }
+
+    /// Names checked inside what a part joins its rows to: orders o JOIN (SELECT ... FROM members WHERE owner_id = $2) m ON ...
+    fn beside(&self, part: usize) -> BTreeSet<String> {
+        let me = &self.parts[part];
+        let Some(first) = me.joins.first().filter(|_| !me.turned) else { return BTreeSet::new() };
+        let kept = |at: usize| match me.joins.iter().find(|j| j.item.contains(&at)) {
+            Some(join) => !join.outer,
+            None => !first.outer && at < first.item.start,
+        };
+        self.parts.iter().filter(|p| match &p.goes_to {
+            GoesTo::Part(to, open) => *to == part && kept(*open),
+            GoesTo::Name(name) => me.sources.iter().any(|s| s.table == *name && kept(s.at)),
+            GoesTo::Answer | GoesTo::Nowhere => false,
+        }).flat_map(|p| self.names(p.named.clone())).collect()
+    }
+}
+
+/// Words before a "(SELECT" whose rows are handed on. After IN, EXISTS or = they only decide which other rows are.
+const HANDED_ON: &[&str] = &["from", "join", "as", "materialized", "lateral", "select", ","];
+/// SELECTs that are read in one statement; more, which nobody writes by hand, are left out.
+const MAX_BLOCKS: usize = 32;
+/// Pairs of equal columns that are kept.
+const MAX_PAIRS: usize = 64;
+
+/// A SELECT, UPDATE or DELETE: its first word, the end, and the parenthesis it stands in.
+struct Block { from: usize, to: usize, open: Option<usize> }
+
+fn blocks(r: &Reader) -> Vec<Block> {
+    let end = r.tokens.len();
+    let mut found = Vec::new();
+    let first = if r.is_any(0, &["with", "insert", "replace"]) {
+        r.at_top(1, end, &["select", "update", "delete"])
+    } else {
+        Some(0)
+    };
+    if let Some(first) = first { arms(r, first, end, None, &mut found); }
+    for i in 2..end {
+        if found.len() >= MAX_BLOCKS { break; }
+        if r.is(i, "select") && r.is(i - 1, "(") && r.is_any(i - 2, HANDED_ON) {
+            if let Some(close) = closes(r, i - 1) { arms(r, i, close, Some(i - 1), &mut found); }
+        }
+    }
+    found
+}
+
+/// The SELECTs joined by UNION. What stands behind EXCEPT or INTERSECT is not handed on, so it ends the search.
+fn arms(r: &Reader, from: usize, to: usize, open: Option<usize>, found: &mut Vec<Block>) {
+    let mut start = from;
+    while found.len() < MAX_BLOCKS {
+        let cut = r.at_top(start, to, &["union", "intersect", "except"]);
+        found.push(Block { from: start, to: cut.unwrap_or(to), open });
+        match cut {
+            Some(at) if r.is(at, "union") => start = if r.is_any(at + 1, &["all", "distinct"]) { at + 2 } else { at + 1 },
+            _ => return,
+        }
+    }
+}
+
+/// A column as written, with the table or alias before it.
+#[derive(Clone)]
+struct Column { of: Option<String>, name: String }
+
+/// A table in FROM or JOIN: what it may be called, and which ON belongs to it.
+struct Source { table: String, written: String, alias: Option<String>, join: Option<usize>, at: usize }
+
+/// An ON or USING, what it joins (item), and the names in its conditions; not those of a column made equal to another column,
+/// which joins and checks nothing.
+struct Join { outer: bool, equal: Vec<(Column, Vec<Value>)>, using: Vec<String>, item: std::ops::Range<usize>, names: Vec<usize> }
+
+/// Where the rows of a part go: to the app, or as one value into another row, or to another part.
+enum GoesTo { Answer, Nowhere, Part(usize, usize), Name(String) }
+
+struct Part {
+    from: usize,
+    to: usize,
+    /// FROM and its joins.
+    tables: std::ops::Range<usize>,
+    goes_to: GoesTo,
+    /// The names in the WHERE.
+    named: Vec<usize>,
+    verb: &'static str,
+    selected: String,
+    sources: Vec<Source>,
+    /// More than one place a column without a table's name before it could belong to.
+    several: bool,
+    joins: Vec<Join>,
+    filter: std::ops::Range<usize>,
+    equal: Vec<(Column, Vec<Value>)>,
+    /// Columns that hold the same value: o.id = i.order_id
+    same: Vec<(Column, Column)>,
+    /// RIGHT or FULL JOIN: an ON then says nothing about the rows of the tables before it.
+    turned: bool,
+}
+
+/// Words that start the next table of a FROM.
+const JOINS: &[&str] = &["join", "inner", "left", "right", "full", "cross", "natural", "straight_join", ","];
+
+fn part(r: &Reader, from: usize, to: usize) -> Option<Part> {
+    let (verb, first, target) = if r.is(from, "update") {
+        ("update", from + 1, None)
+    } else if r.is(from, "delete") {
+        let at = r.at_top(from, to, &["from"])?;
+        // MySQL: DELETE o FROM orders o JOIN ...
+        ("delete", at + 1, (at > from + 1).then(|| plain(r.text(from + 1))))
+    } else if r.is(from, "select") {
+        ("select", r.at_top(from, to, &["from"])? + 1, None)
     } else {
         return None;
     };
-    let (mut at, last) = r.name(table_at)?;
-    let table = r.written(table_at, at);
-    let mut names = vec![plain(r.text(last))];
-    if r.is(at, "as") { at += 1; }
-    if r.is_name(at) && !r.is_any(at, NOT_ALIAS) && !r.is_any(at, AFTER_WHERE) { names.push(plain(r.text(at))); }
-
-    // the WHERE of this statement, not of a subquery in it
-    let mut depth = 0i32;
-    let start = (at..r.tokens.len()).find(|&i| {
-        if r.is(i, "(") { depth += 1; }
-        if r.is(i, ")") { depth -= 1; }
-        depth == 0 && r.is(i, "where")
-    })? + 1;
-    let several = (at..start).any(|i| r.is(i, "join") || r.is(i, ",") && verb != "update" || r.is(i, "from"));
-    let end = (start..r.tokens.len()).find(|&i| {
-        if r.is(i, "(") { depth += 1; }
-        if r.is(i, ")") { depth -= 1; }
-        depth == 0 && r.is_any(i, AFTER_WHERE)
-    }).unwrap_or(r.tokens.len());
-    if (end..r.tokens.len()).any(|i| r.is_any(i, &["union", "intersect", "except"])) { return None; }
-
-    let mentioned = (start..end).filter(|&i| r.is_name(i)).map(|i| plain(r.text(i))).collect();
-    let mut conditions = Vec::new();
-    if deepest(&r, start, end) <= MAX_LEVELS {
-        all_of(&r, start, end, &mut |from, to| {
-            if let Some(condition) = equality(&r, from, to, &names, several) { conditions.push(condition); }
-        });
+    let selected = if verb == "select" && first > from + 2 {
+        r.sql[r.tokens[from + 1].start..r.tokens[first - 1].start].to_string()
+    } else { String::new() };
+    let filter = match r.at_top(first, to, &["where"]) {
+        Some(at) => at + 1..r.at_top(at + 1, to, AFTER_WHERE).unwrap_or(to),
+        None => to..to,
+    };
+    let tables = first..r.at_top(first, to, &["where", "set", "order", "group", "limit", "returning", "for", "having",
+        "offset", "window", "fetch"]).unwrap_or(to);
+    let named = filter.clone().filter(|&i| r.is_name(i)).collect();
+    let mut part = Part { from, to, tables, goes_to: GoesTo::Answer, named, verb, selected, sources: Vec::new(), several: false, joins: Vec::new(), filter, equal: Vec::new(),
+        same: Vec::new(), turned: false };
+    part.read_from(r, part.tables.start, part.tables.end);
+    if verb != "select" {
+        // UPDATE a SET ... FROM b, DELETE FROM a USING b: only the rows of a are written
+        part.several |= part.sources.len() > 1 || (first..part.filter.start.min(to)).any(|i| r.is_any(i, &["from", "using"]));
+        match target {
+            Some(target) => part.sources.retain(|s| s.alias.as_ref().unwrap_or(&s.table) == &target),
+            None => part.sources.truncate(1),
+        }
     }
-    Some(Record { verb, table, mentioned, conditions, selected })
+    let (from, to) = (part.filter.start, part.filter.end);
+    part.equal = part.equalities(r, from, to);
+    Some(part)
+}
+
+impl Part {
+    fn read_from(&mut self, r: &Reader, from: usize, to: usize) {
+        let mut at = from;
+        let mut outer = false;
+        while at < to {
+            while r.is_any(at, &["only", "lateral"]) { at += 1; }
+            let source = r.name(at).filter(|&(next, _)| next <= to && !r.is(next, "("));
+            if let Some((next, last)) = source {
+                let mut alias = if r.is(next, "as") { next + 1 } else { next };
+                if alias >= to || !r.is_name(alias) || r.is_any(alias, NOT_ALIAS) || r.is_any(alias, AFTER_WHERE) { alias = 0; }
+                self.sources.push(Source { table: plain(r.text(last)), written: r.written(at, next),
+                    alias: (alias > 0).then(|| plain(r.text(alias))), join: None, at });
+            } else {
+                self.several = true; // a subquery or a function: its columns can have any name
+            }
+            let next = r.at_top(at, to, JOINS).unwrap_or(to);
+            if let Some(on) = r.at_top(at, next, &["on", "using"]) {
+                let mut join = Join { outer, equal: Vec::new(), using: Vec::new(), item: at..on, names: Vec::new() };
+                if r.is(on, "using") {
+                    join.using = (on + 1..next).filter(|&i| r.is_name(i)).map(|i| plain(r.text(i))).collect();
+                } else {
+                    join.equal = self.equalities(r, on + 1, next);
+                    join.names = names_in_conditions(r, on + 1, next);
+                }
+                if source.is_some() { self.sources.last_mut().unwrap().join = Some(self.joins.len()); }
+                self.joins.push(join);
+            }
+            at = next;
+            outer = false;
+            while at < to && r.is_any(at, JOINS) || r.is(at, "outer") {
+                outer |= r.is(at, "left");
+                self.turned |= r.is_any(at, &["right", "full"]);
+                at += 1;
+            }
+        }
+        self.several |= self.sources.len() > 1;
+    }
+
+    /// The conditions between from and to that every row must meet; those between two columns go to `same`.
+    fn equalities(&mut self, r: &Reader, from: usize, to: usize) -> Vec<(Column, Vec<Value>)> {
+        let mut found = Vec::new();
+        if from >= to || deepest(r, from, to) > MAX_LEVELS { return found; }
+        all_of(r, from, to, &mut |from, to| {
+            if let Some(condition) = equality(r, from, to) { found.push(condition); }
+            else if self.same.len() < MAX_PAIRS { self.same.extend(same_value(r, from, to)); }
+        });
+        found
+    }
+
+    /// Names in the conditions that rows joined by `own` have to meet: the WHERE, and each ON that leaves rows out.
+    fn checks(&self, own: &[usize]) -> Vec<usize> {
+        let mut names = self.named.clone();
+        if !self.turned {
+            names.extend(self.joins.iter().enumerate().filter(|(j, join)| !join.outer || own.contains(j)).flat_map(|(_, join)| &join.names));
+        }
+        names
+    }
+
+    fn records(&self, r: &Reader, table: &str, outside: &BTreeSet<String>) -> Vec<Record> {
+        let twice = self.sources.iter().filter(|s| s.table == table).count() > 1;
+        self.sources.iter().filter(|s| s.table == table).take(MAX_BLOCKS).filter_map(|source| {
+            let ours = |c: &Column| match &c.of {
+                Some(of) => source.alias.as_ref() == Some(of) || (!(twice && source.alias.is_some()) && *of == source.table),
+                None => !self.several,
+            };
+            let using = source.join.map_or(&[][..], |j| &self.joins[j].using);
+            let mut known: Vec<&(Column, Vec<Value>)> = self.equal.iter().collect();
+            if !self.turned {
+                known.extend(self.joins.iter().enumerate().filter(|(j, join)| !join.outer || source.join == Some(*j))
+                    .flat_map(|(_, join)| &join.equal));
+            }
+            let mut conditions = Vec::new();
+            for (column, values) in &known {
+                let mut add = |name: &str| conditions.push((name.to_string(), values.iter().map(|v| Value(v.0.clone())).collect()));
+                if ours(column) || using.contains(&plain(&column.name)) { add(&column.name); continue; }
+                for (a, b) in &self.same {
+                    for (mine, other) in [(a, b), (b, a)] {
+                        if ours(mine) && other.is(column) { add(&mine.name); }
+                    }
+                }
+            }
+            let own: Vec<usize> = source.join.into_iter().collect();
+            let mentioned = self.checks(&own).iter().map(|&i| plain(r.text(i))).chain(outside.iter().cloned()).collect();
+            (!conditions.is_empty() || !self.filter.is_empty()).then(|| Record { verb: self.verb, table: source.written.clone(),
+                mentioned, conditions, selected: self.selected.clone() })
+        }).collect()
+    }
+}
+
+impl Column {
+    fn is(&self, other: &Column) -> bool { self.of.is_some() && self.of == other.of && plain(&self.name) == plain(&other.name) }
+}
+
+/// column = column, and nothing else.
+fn same_value(r: &Reader, from: usize, to: usize) -> Option<(Column, Column)> {
+    let (next, a) = r.column(from)?;
+    if !r.is(next, "=") { return None; }
+    let (end, b) = r.column(next + 1)?;
+    (end == to).then_some((a, b))
+}
+
+/// The names between from and to, without those of "column = column".
+fn names_in_conditions(r: &Reader, from: usize, to: usize) -> Vec<usize> {
+    let mut joining = Vec::new();
+    if deepest(r, from, to) <= MAX_LEVELS {
+        all_of(r, from, to, &mut |from, to| if same_value(r, from, to).is_some() { joining.push((from, to)); });
+    }
+    let mut joining = joining.into_iter().peekable();
+    (from..to).filter(|&i| {
+        while joining.next_if(|&(_, end)| end <= i).is_some() {}
+        r.is_name(i) && !joining.peek().is_some_and(|&(start, _)| start <= i)
+    }).collect()
 }
 
 fn deepest(r: &Reader, from: usize, to: usize) -> usize {
@@ -164,24 +475,23 @@ fn all_of(r: &Reader, from: usize, to: usize, each: &mut impl FnMut(usize, usize
     }
 }
 
-fn closes(r: &Reader, open: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    (open..r.tokens.len()).find(|&i| {
-        if r.is(i, "(") { depth += 1; }
-        if r.is(i, ")") { depth -= 1; }
-        depth == 0
-    })
+fn closes(r: &Reader, open: usize) -> Option<usize> { r.closing.get(open).copied().flatten() }
+
+/// Where each "(" is closed, found in one pass.
+fn closing(r: &Reader) -> Vec<Option<usize>> {
+    let mut found = vec![None; r.tokens.len()];
+    let mut open = Vec::new();
+    for i in 0..r.tokens.len() {
+        if r.is(i, "(") { open.push(i); }
+        if r.is(i, ")") { if let Some(at) = open.pop() { found[at] = Some(i); } }
+    }
+    found
 }
 
 /// column = value, value = column, column IN (values); a cast after the value ("$1::int") is fine.
-fn equality(r: &Reader, from: usize, to: usize, names: &[String], several: bool) -> Option<(String, Vec<Value>)> {
-    let column = |i: usize| -> Option<(usize, String)> {
-        let (next, last) = r.name(i)?;
-        let ours = if last == i { !several } else { names.contains(&plain(r.text(last - 2))) };
-        ours.then(|| (next, r.text(last).to_string()))
-    };
+fn equality(r: &Reader, from: usize, to: usize) -> Option<(Column, Vec<Value>)> {
     let ends = |i: usize| i == to || (r.is(i, ":") && r.is(i + 1, ":")) || (r.is(i, ":") && r.tokens.get(i + 1).is_some_and(|t| t.kind == Kind::Param));
-    if let Some((next, name)) = column(from) {
+    if let Some((next, name)) = r.column(from) {
         if r.is(next, "=") {
             let at = if r.is(next + 1, "=") { next + 2 } else { next + 1 };
             // PostgreSQL: id = ANY($1), the whole list in one parameter
@@ -209,7 +519,7 @@ fn equality(r: &Reader, from: usize, to: usize, names: &[String], several: bool)
     }
     let value = r.value(from)?;
     if !r.is(from + 1, "=") { return None; }
-    let (next, name) = column(from + 2)?;
+    let (next, name) = r.column(from + 2)?;
     (next == to).then(|| (name, vec![value]))
 }
 
@@ -228,13 +538,14 @@ pub fn encode(record: &Record) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn shown(sql: &str) -> String {
-        match of(sql, "postgresql") {
-            None => "-".into(),
-            Some(r) => format!("{} {} {}", r.verb, r.table, r.conditions.iter()
-                .map(|(c, v)| format!("{c}={}", v.iter().map(|v| v.0.as_str()).collect::<Vec<_>>().join("|"))).collect::<Vec<_>>().join(" ")),
-        }
+    fn shown_in(sql: &str, table: &str) -> String {
+        let found = of(sql, "postgresql", table);
+        if found.is_empty() { return "-".into(); }
+        found.iter().map(|r| format!("{} {} {}", r.verb, r.table, r.conditions.iter()
+            .map(|(c, v)| format!("{c}={}", v.iter().map(|v| v.0.as_str()).collect::<Vec<_>>().join("|"))).collect::<Vec<_>>().join(" ")))
+            .collect::<Vec<_>>().join("; ")
     }
+    fn shown(sql: &str) -> String { shown_in(sql, "orders") }
 
     #[test]
     fn the_record_a_statement_names() {
@@ -250,7 +561,7 @@ mod tests {
             ("DELETE FROM orders WHERE id = ANY($1)", "delete orders id=p0"),
             ("SELECT * FROM orders WHERE id = :id", "select orders id=n:id"),
             ("SELECT * FROM orders WHERE $1 = id", "select orders id=p0"),
-            ("SELECT * FROM orders AS o JOIN c ON c.id = o.c WHERE o.id = $1 AND c.id = $2", "select orders id=p0"),
+            ("SELECT * FROM orders AS o JOIN c ON c.id = o.c WHERE o.id = $1 AND c.id = $2", "select orders id=p0 c=p1"),
             // not certain: nothing
             ("SELECT * FROM orders WHERE id = $1 OR a = 1", "select orders "),
             ("SELECT * FROM orders WHERE NOT id = $1", "select orders "),
@@ -264,24 +575,97 @@ mod tests {
         ] {
             assert_eq!(shown(sql), want, "{sql}");
         }
-        assert_eq!(of("SELECT t FROM orders WHERE id = 1 AND \"OwnerId\" = 2", "").unwrap().mentioned, ["id", "and", "ownerid"]);
+        assert_eq!(of("SELECT t FROM orders WHERE id = 1 AND \"OwnerId\" = 2", "", "orders")[0].mentioned, ["id", "and", "ownerid"]);
+    }
+
+    #[test]
+    fn a_record_reached_through_other_tables() {
+        for (sql, want) in [
+            ("SELECT * FROM items i JOIN orders o ON o.id = i.order_id WHERE o.id = $1", "select orders id=p0"),
+            ("SELECT * FROM items i JOIN orders o ON o.id = i.order_id WHERE i.order_id = $1", "select orders id=p0"),
+            ("SELECT * FROM items i LEFT JOIN orders o ON i.order_id = o.id WHERE i.order_id = $1", "select orders id=p0"),
+            ("SELECT * FROM items i, orders o WHERE i.order_id = o.id AND i.order_id = $1", "select orders id=p0"),
+            ("SELECT * FROM items i JOIN orders o ON o.id = i.order_id AND o.id = $1", "select orders id=p0"),
+            ("SELECT * FROM items i LEFT JOIN orders o ON o.id = $1", "select orders id=p0"),
+            ("SELECT * FROM items JOIN orders USING (order_id) WHERE order_id = ?", "select orders order_id=p0"),
+            ("SELECT * FROM orders a JOIN orders b ON b.parent = a.id WHERE b.id = $1", "select orders ; select orders id=p0"),
+            ("SELECT x.* FROM (SELECT * FROM orders WHERE id = $1) x", "select orders id=p0"),
+            ("WITH o AS (SELECT * FROM orders WHERE id = $1) SELECT * FROM o JOIN u ON u.id = o.owner_id", "select orders id=p0"),
+            ("SELECT id FROM items WHERE a = 1 UNION ALL SELECT id FROM orders WHERE id = $1", "select orders id=p0"),
+            ("SELECT name, (SELECT total FROM orders WHERE id = $1) FROM users", "select orders id=p0"),
+            ("INSERT INTO copies SELECT * FROM orders WHERE id = $1", "select orders id=p0"),
+            ("DELETE o FROM orders o JOIN items i ON i.order_id = o.id WHERE o.id = ?", "delete orders id=p0"),
+            ("UPDATE orders o JOIN items i ON i.order_id = o.id SET o.a = ? WHERE o.id = ?", "update orders id=p1"),
+            ("UPDATE orders SET a = 1 FROM items i WHERE orders.id = $1", "update orders id=p0"),
+            // not certain, not read, or not written: nothing
+            ("SELECT * FROM orders o LEFT JOIN items i ON o.id = $1", "-"),
+            ("SELECT * FROM orders o RIGHT JOIN items i ON o.id = $1 WHERE i.a = 1", "select orders "),
+            ("SELECT * FROM items i JOIN orders o ON o.id = i.order_id WHERE i.order_id = $1 OR i.b = 2", "select orders "),
+            ("SELECT * FROM items i JOIN orders o ON o.id > i.order_id WHERE i.order_id = $1", "select orders "),
+            ("SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM orders WHERE id = $1)", "-"),
+            ("SELECT * FROM items WHERE order_id IN (SELECT id FROM orders WHERE id = $1)", "-"),
+            ("DELETE FROM items WHERE order_id IN (SELECT id FROM (SELECT id FROM orders WHERE id = $1) t)", "-"),
+            ("WITH orders (id, total) AS (SELECT 2, 5) SELECT * FROM orders WHERE id = $1", "-"),
+            ("SELECT id FROM items EXCEPT SELECT id FROM orders WHERE id = $1", "-"),
+            ("DELETE i FROM orders o JOIN items i ON i.order_id = o.id WHERE o.id = ?", "-"),
+            ("UPDATE items SET a = 1 FROM orders o WHERE o.id = $1", "-"),
+            ("WITH orders AS (SELECT * FROM old WHERE a = 1) SELECT * FROM orders WHERE id = $1", "-"),
+        ] {
+            assert_eq!(shown(sql), want, "{sql}");
+        }
+        // the owner compared anywhere is the app's own check; the owner used to join is not
+        let owner = |sql: &str| of(sql, "", "orders")[0].mentioned.iter().any(|m| m == "owner_id");
+        assert!(owner("SELECT * FROM (SELECT * FROM orders WHERE id = $1) o WHERE o.owner_id = $2"));
+        assert!(owner("SELECT * FROM items i JOIN orders o ON o.id = i.order_id AND o.owner_id = $2 WHERE o.id = $1"));
+        for checked in [
+            "SELECT * FROM items i LEFT JOIN orders o ON o.id = i.order_id AND o.owner_id = $2 WHERE o.id = $1",
+            "SELECT * FROM orders o JOIN members m ON m.order_id = o.id AND (m.owner_id = $2 OR m.all) WHERE o.id = $1",
+            "SELECT * FROM orders o JOIN members m ON m.order_id = o.id WHERE o.id = $1 AND m.owner_id = $2",
+            "SELECT * FROM orders o WHERE id = $1 AND EXISTS (SELECT 1 FROM members m WHERE m.owner_id = $2)",
+            "WITH o AS (SELECT * FROM orders WHERE id = $1), p AS (SELECT * FROM o) SELECT * FROM p WHERE owner_id = $2",
+            "WITH o (id, owner_id) AS MATERIALIZED (SELECT * FROM orders WHERE id = $1) SELECT * FROM o WHERE owner_id = $2",
+            "SELECT * FROM items i LEFT JOIN (SELECT * FROM orders WHERE id = $1) o ON o.id = i.order_id AND o.owner_id = $2",
+            "SELECT * FROM (SELECT * FROM (SELECT * FROM orders WHERE id = $1) a) b WHERE owner_id = $2",
+            "SELECT * FROM orders o JOIN (SELECT order_id FROM grants WHERE owner_id = $2) g ON g.order_id = o.id WHERE o.id = $1",
+            "SELECT * FROM (SELECT order_id FROM grants WHERE owner_id = $2) g JOIN orders o ON g.order_id = o.id WHERE o.id = $1",
+            "WITH g AS (SELECT * FROM grants WHERE owner_id = $2) SELECT * FROM orders o JOIN g ON g.order_id = o.id WHERE o.id = $1",
+            "WITH o AS (SELECT * FROM orders WHERE id = $1) SELECT *, (SELECT count(*) FROM o) FROM o WHERE owner_id = $2",
+            "WITH RECURSIVE o AS (SELECT * FROM orders WHERE id = $1 UNION ALL SELECT p.* FROM orders p JOIN o ON p.id = o.parent) SELECT * FROM o WHERE owner_id = $2",
+        ] { assert!(owner(checked), "{checked}"); }
+        // the owner column of something else, in a place that leaves no order out
+        for unchecked in [
+            "SELECT * FROM orders o JOIN users u ON u.id = o.owner_id WHERE o.id = $1",
+            "SELECT * FROM orders o LEFT JOIN favorites f ON f.order_id = o.id AND f.owner_id = $2 WHERE o.id = $1",
+            "SELECT o.total, (SELECT count(*) FROM favorites WHERE owner_id = $2) FROM orders o WHERE o.id = $1",
+            "SELECT o.total, (SELECT n FROM (SELECT 1 n FROM favorites WHERE owner_id = $2) x) FROM orders o WHERE o.id = $1",
+            "SELECT total FROM orders WHERE id = $1 UNION ALL SELECT order_id FROM favorites WHERE owner_id = $2",
+            "SELECT (SELECT total FROM orders WHERE id = $1) FROM users WHERE owner_id = $2",
+            "WITH f AS (SELECT * FROM favorites WHERE owner_id = $2) SELECT * FROM orders o LEFT JOIN f ON f.a = 1 WHERE o.id = $1",
+            "WITH x AS (SELECT * FROM orders WHERE id = $1) SELECT total, (SELECT count(*) FROM x WHERE x.owner_id = $2) FROM x",
+            "WITH x AS (SELECT * FROM orders WHERE id = $1) SELECT * FROM x WHERE owner_id = $2 UNION ALL SELECT * FROM x",
+            "SELECT * FROM orders o LEFT JOIN (SELECT * FROM favorites WHERE owner_id = $2) f ON f.a = o.id WHERE o.id = $1",
+            "SELECT * FROM orders o, (SELECT count(*) FROM favorites WHERE owner_id = $2) f WHERE o.id = $1",
+            "SELECT * FROM (SELECT * FROM orders WHERE id = $1) o LEFT JOIN f ON f.owner_id = $2",
+        ] { assert!(!owner(unchecked), "{unchecked}"); }
     }
 
     #[test]
     fn nested_parentheses_end() {
         for (levels, want) in [(60, "select t id=l1"), (100_000, "select t ")] {
             let started = std::time::Instant::now();
-            assert_eq!(shown(&format!("select * from t where {}id = 1{}", "(".repeat(levels), ")".repeat(levels))), want);
+            assert_eq!(shown_in(&format!("select * from t where {}id = 1{}", "(".repeat(levels), ")".repeat(levels)), "t"), want);
             assert!(started.elapsed().as_secs() < 3);
         }
     }
 
     #[test]
     fn hostile_statements_take_no_time() {
-        for (head, unit) in [("", "("), ("", "id = ("), ("", "a and "), ("id in (1", ",1"), ("id in (?", ",?"), ("", "a."), ("", "select ")] {
+        for (head, unit) in [("", "("), ("", "id = ("), ("", "a and "), ("id in (1", ",1"), ("id in (?", ",?"), ("", "a."), ("", "select "), ("", "(select * from t where "),
+            ("1=1 union ", "select * from t where a = b union "), ("a = 1 and ", "a.b = t.c and a.b = 1 and "), ("1=1 union select * from ", "(select "),
+            ("1=1 union select * from t where ", "x from (select "), ("1=1 union select * from t join ", "t on a = 1 join "), ("1=1 union select * from ", "t,")] {
             let sql = format!("select * from t where {head}{}", unit.repeat(100_000));
             let started = std::time::Instant::now();
-            of(&sql, "");
+            of(&sql, "", "t");
             assert!(started.elapsed().as_secs() < 5, "{unit}");
         }
     }

@@ -43,7 +43,7 @@ fn line(f: Option<Finding>) -> String {
 /// 7 regex / 8 xss: [value]                    -> "1" or ""
 /// 9 scan: [values...]                         -> "index\tregex|xss" per risky value
 /// 11 template: [source, syntax, users...]     -> like sql
-/// 10 record: [statement, dialect]             -> see `record::encode`, one per line ("selected" on one line)
+/// 10 record: [statement, dialect, table]      -> records split by U+001E, see `record::encode`, one per line ("selected" on one line)
 pub fn dispatch(op: u32, args: &[&str]) -> String {
     let rest = |n: usize| if args.len() > n { &args[n..] } else { &[][..] };
     match op {
@@ -66,9 +66,9 @@ pub fn dispatch(op: u32, args: &[&str]) -> String {
             }
             out.join("\n")
         }
-        OP_RECORD if args.len() >= 2 => record::of(args[0], args[1])
-            .map(|r| record::encode(&r).iter().map(|l| l.replace(['\n', '\r'], " ")).collect::<Vec<_>>().join("\n"))
-            .unwrap_or_default(),
+        OP_RECORD if args.len() >= 3 => record::of(args[0], args[1], args[2]).iter()
+            .map(|r| record::encode(r).iter().map(|l| l.replace(['\n', '\r', '\u{1e}'], " ")).collect::<Vec<_>>().join("\n"))
+            .collect::<Vec<_>>().join("\u{1e}"),
         OP_TEMPLATE if args.len() >= 2 => line(template::check(args[0], rest(2), args[1])),
         _ => String::new(),
     }
