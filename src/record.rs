@@ -124,14 +124,23 @@ pub fn of(sql: &str, dialect: &str) -> Option<Record> {
 
     let mentioned = (start..end).filter(|&i| r.is_name(i)).map(|i| plain(r.text(i))).collect();
     let mut conditions = Vec::new();
-    all_of(&r, start, end, 0, &mut |from, to| {
-        if let Some(condition) = equality(&r, from, to, &names, several) { conditions.push(condition); }
-    });
+    if deepest(&r, start, end) <= MAX_LEVELS {
+        all_of(&r, start, end, &mut |from, to| {
+            if let Some(condition) = equality(&r, from, to, &names, several) { conditions.push(condition); }
+        });
+    }
     Some(Record { verb, table, mentioned, conditions, selected })
 }
 
+fn deepest(r: &Reader, from: usize, to: usize) -> usize {
+    (from..to).fold((0usize, 0usize), |(depth, most), i| {
+        let depth = if r.is(i, "(") { depth + 1 } else if r.is(i, ")") { depth.saturating_sub(1) } else { depth };
+        (depth, most.max(depth))
+    }).1
+}
+
 /// Calls `each` for every condition joined by AND between from and to, inside plain parentheses too.
-fn all_of(r: &Reader, from: usize, to: usize, level: usize, each: &mut impl FnMut(usize, usize)) {
+fn all_of(r: &Reader, from: usize, to: usize, each: &mut impl FnMut(usize, usize)) {
     let mut depth = 0i32;
     let mut between = false;
     let mut cuts = vec![from];
@@ -148,7 +157,7 @@ fn all_of(r: &Reader, from: usize, to: usize, level: usize, each: &mut impl FnMu
     for (n, &start) in cuts.iter().enumerate() {
         let end = cuts.get(n + 1).map_or(to, |next| next - 1);
         if r.is(start, "(") && end > start + 1 && closes(r, start) == Some(end - 1) {
-            if level < MAX_LEVELS { all_of(r, start + 1, end - 1, level + 1, each); }
+            all_of(r, start + 1, end - 1, each);
         } else {
             each(start, end);
         }
