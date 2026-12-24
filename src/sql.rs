@@ -18,7 +18,13 @@ pub enum Kind { Ws, Comment, Str, QIdent, Param, Number, Word, Op }
 pub struct Token { pub kind: Kind, pub start: usize, pub end: usize }
 
 /// Text that could change a statement's structure: punctuation or an SQL keyword as a whole word.
+///
+/// One sign alone ("*" or "=" typed in a search box) is in most statements anyway and is no attack by itself. The signs
+/// that open or close something, or do so next to their like (quotes, ; # - / |), are still judged.
 pub fn meaningful(user: &str) -> bool {
+    if user.len() == 1 && "*=,()<>+%&".contains(user) {
+        return false;
+    }
     if user.chars().any(|c| "'\"`;()=<>|&+-*/#%,".contains(c)) {
         return true;
     }
