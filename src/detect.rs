@@ -92,7 +92,10 @@ fn event_handler(c: &[char], lt: usize, clean_until: &mut usize) -> bool {
     false
 }
 
-fn script_url(c: &[char]) -> bool {
+fn script_url(text: &[char]) -> bool {
+    // browsers drop tabs and line ends anywhere in a link, and control characters before it
+    let kept: Vec<usize> = (0..text.len()).filter(|&i| !text[i].is_control()).collect();
+    let c: Vec<char> = kept.iter().map(|&i| text[i]).collect();
     for keyword in ["javascript", "vbscript"] {
         let k: Vec<char> = keyword.chars().collect();
         for start in 0..c.len() {
@@ -101,10 +104,11 @@ fn script_url(c: &[char]) -> bool {
             let mut b = start;
             while b > 0 && c[b - 1].is_whitespace() { b -= 1; }
             if b > 0 && !"=(\"'`".contains(c[b - 1]) { continue; }
-            let colon = skip_ws(c, start + k.len());
-            if c.get(colon) == Some(&':') && c.get(colon + 1).map_or(false, |ch| !ch.is_whitespace()) {
-                return true;
-            }
+            let colon = skip_ws(&c, start + k.len());
+            if c.get(colon) != Some(&':') || c.get(colon + 1).map_or(true, |ch| ch.is_whitespace()) { continue; }
+            // "JavaScript:" as the first line of a text is a heading
+            if b == 0 && matches!(text[kept[colon] + 1], '\n' | '\r') { continue; }
+            return true;
         }
     }
     false
@@ -154,11 +158,12 @@ mod tests {
     fn xss() {
         for bad in ["<script>alert(1)</script>", "<img src=x onerror=alert(1)>", "<svg/onload=alert(1)>",
                     "javascript:alert(1)", "<a href=\"javascript:alert(1)\">x</a>", "&#106;avascript&colon;alert(1)",
-                    "%3Cscript%3E", "data:text/html,<b>x", "< ScRiPt >", "<iframe src=x>"] {
+                    "%3Cscript%3E", "data:text/html,<b>x", "<a href=\"jav&#x09;ascript:alert(1)\">", "<a href='java&Tab;script:x'>",
+                    "<a href='java&NewLine;script:x'>", "java\tscript:x", "javascript:\talert(1)", "<a href=\"\u{1}javascript:x\">", "<a href=java&#10;script:x>", "< ScRiPt >", "<iframe src=x>"] {
             assert!(xss_risk(bad), "{bad}");
         }
         for good in ["a < b", "<3", "I love <b>bold</b>", "use the online tool", "time: 10:30", "عربي <مرحبا>",
-                     "Note: javascript is fun", "<p class=\"one\">"] {
+                     "Note: javascript is fun", "JavaScript:\n- arrays\n- maps", "I know\njavascript: a lot", "<p class=\"one\">"] {
             assert!(!xss_risk(good), "{good}");
         }
     }

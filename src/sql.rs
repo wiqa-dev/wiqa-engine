@@ -166,10 +166,69 @@ fn negative_number(sql: &str, tokens: &[Token], first: usize, start: usize, end:
     })
 }
 
+/// "1,2,3" inside IN (...), and "price,name desc" or "2,1" after ORDER BY, GROUP BY or SELECT: a list of numbers or plain
+/// column names where the statement already holds such a list. One of them alone passes there too, and several say no
+/// more. In IN only numbers do: "id IN (1,id)" is true for every row.
+fn plain_list(sql: &str, tokens: &[Token], first: usize, end: usize) -> bool {
+    let text = |t: &Token| &sql[t.start..t.end];
+    let is_kind = |t: &Token, kinds: &[Kind]| kinds.contains(&t.kind);
+    let (mut words, mut commas) = (false, false);
+    let mut fresh = true; // a value has to come next
+    let mut previous: Option<&Token> = None;
+    for t in tokens[first..].iter().take_while(|t| t.start < end).filter(|t| t.kind != Kind::Ws) {
+        match text(t) {
+            "," if !fresh => { commas = true; fresh = true; }
+            "." if previous.is_some_and(|p| p.kind == Kind::Word && p.end == t.start) => fresh = true,
+            "-" if fresh => {}
+            word if t.kind == Kind::Word && !fresh => {
+                if !["asc", "desc"].iter().any(|w| word.eq_ignore_ascii_case(w)) { return false; }
+            }
+            word if t.kind == Kind::Word => {
+                if KEYWORDS.iter().any(|k| word.eq_ignore_ascii_case(k)) { return false; }
+                words = true;
+                fresh = false;
+            }
+            _ if t.kind == Kind::Number && fresh => fresh = false,
+            _ => return false,
+        }
+        previous = Some(t);
+    }
+    if !commas || fresh { return false; }
+    // what list does it stand in?
+    for (i, t) in tokens[..first].iter().enumerate().rev().take(LIST_READ) {
+        if is_kind(t, &[Kind::Ws, Kind::Number, Kind::QIdent, Kind::Param]) { continue; }
+        let before = |n: usize| tokens[..i].iter().rev().filter(|t| t.kind != Kind::Ws).nth(n).map_or("", text);
+        match text(t) {
+            "," | "." | "-" => {}
+            "(" => return !words && before(0).eq_ignore_ascii_case("in"),
+            word if t.kind == Kind::Word => {
+                if word.eq_ignore_ascii_case("by") { return ["order", "group"].iter().any(|w| before(0).eq_ignore_ascii_case(w)); }
+                if ["select", "distinct"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+                    // INSERT INTO t (a, b) SELECT ...: another value there fills another column
+                    return !tokens[..i].iter().rev().take(LIST_READ).any(|t| t.kind == Kind::Word && ["into", "insert", "replace"].iter().any(|w| text(t).eq_ignore_ascii_case(w)));
+                }
+                if NO_LIST.iter().any(|w| word.eq_ignore_ascii_case(w)) { return false; }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Tokens read back from a list: a long one that names itself again and again must not take long.
+const LIST_READ: usize = 5_000;
+
+/// Words that end the way back to the word a list belongs to: tables, new values and conditions are other lists.
+const NO_LIST: &[&str] = &[
+    "from", "join", "set", "values", "into", "update", "using", "on", "table", "where", "and", "or", "not", "limit", "offset",
+    "having", "returning", "in", "like", "between", "case", "when", "then", "else", "union", "with", "as", "interval", "call",
+    "exec", "execute", "is",
+];
+
 fn benign(sql: &str, tokens: &[Token], start: usize, end: usize) -> bool {
     // tokens are in order and back to back: jump to the first one that reaches past `start`
     let first = tokens.partition_point(|t| t.end <= start);
-    if negative_number(sql, tokens, first, start, end) {
+    if negative_number(sql, tokens, first, start, end) || plain_list(sql, tokens, first, end) {
         return true;
     }
     let mut overlapping = tokens[first..].iter().take_while(|t| t.start < end).filter(|t| t.kind != Kind::Ws);
@@ -273,6 +332,27 @@ mod tests {
                             ("-5", "SELECT 1 WHERE `limit` {}"), ("-5 OR 1=1", "SELECT 1 LIMIT {}")] {
             assert!(hit(user, sql), "{user} in {sql}");
         }
+    }
+
+    #[test]
+    fn a_list_of_numbers_or_columns_stands_where_one_belongs() {
+        for (user, sql) in [
+            ("1,2,3", "SELECT * FROM p WHERE a = 1 AND id IN ({}) AND b = 2"), ("1, 2", "SELECT * FROM p WHERE id in (0, {})"),
+            ("-1,2", "SELECT * FROM p WHERE id IN ({})"), ("1,2", "SELECT * FROM p WHERE id IN (1{},3)"),
+            ("price,name", "SELECT * FROM p ORDER BY {}"), ("price desc, p.name ASC", "SELECT * FROM p ORDER BY id, {} LIMIT 5"),
+            ("2,1", "SELECT a, b FROM p ORDER BY {}"), ("name, price", "SELECT {} FROM p"), ("name,price", "SELECT DISTINCT id, {} FROM p"),
+            ("a,b", "SELECT count(*) FROM p GROUP BY {}"),
+        ] { assert!(!hit(user, sql), "{user} in {sql}"); }
+        for (user, sql) in [
+            ("1,id", "SELECT * FROM p WHERE id IN ({})"), ("1,2) OR (1=1", "SELECT * FROM p WHERE id IN ({})"),
+            ("1,(select 1)", "SELECT * FROM p WHERE id IN ({})"), ("1,'a'", "SELECT * FROM p WHERE id IN ({})"),
+            ("p,users", "SELECT * FROM {}"), ("name, role", "UPDATE u SET a = 1, {} = 2"), ("1,2", "INSERT INTO u VALUES ({})"),
+            ("1,1", "INSERT INTO u (a, b, c) VALUES (3, {})"), ("name,sleep(5)", "SELECT * FROM p ORDER BY {}"),
+            ("a,b from users", "SELECT {} FROM p"), ("name,(case when 1 then a else b end)", "SELECT * FROM p ORDER BY {}"),
+            ("name password, a", "SELECT {} FROM p"), ("1,2", "SELECT * FROM p WHERE id = {}"), ("a,b", "SELECT f({}) FROM p"),
+            ("name,", "SELECT * FROM p ORDER BY {}"), ("name,a--", "SELECT * FROM p ORDER BY {}"), ("*,a", "SELECT {} FROM p"),
+            ("a,null", "SELECT {} FROM p"), ("1,1", "INSERT INTO g (uid, admin) SELECT {}"), ("1,1", "REPLACE g SELECT DISTINCT {}"), ("1,2", "SELECT 1 UNION SELECT a FROM p WHERE x IN (SELECT 1) AND y = {}"),
+        ] { assert!(hit(user, sql), "{user} in {sql}"); }
     }
 
     #[test]

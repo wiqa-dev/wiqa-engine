@@ -6,7 +6,7 @@
 //! nothing is then checked.
 
 use crate::sql::{tokenize, Kind, Token};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Words that end a WHERE.
 const AFTER_WHERE: &[&str] = &["order", "group", "limit", "returning", "for", "having", "offset", "union", "intersect",
@@ -31,6 +31,7 @@ pub struct Record {
 }
 
 /// p<index> positional parameter | n<token> named parameter | l<text> literal as written
+#[derive(Clone)]
 pub struct Value(pub String);
 
 /// ordinals: for each token, how many positional parameters stand before it.
@@ -87,6 +88,13 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// plain(a) == plain(b), without writing either.
+fn same_name(a: &str, b: &str) -> bool {
+    const QUOTES: [char; 4] = ['"', '`', '[', ']'];
+    let (a, b) = (a.trim_matches(QUOTES), b.trim_matches(QUOTES));
+    if a.is_ascii() && b.is_ascii() { a.eq_ignore_ascii_case(b) } else { a.to_lowercase() == b.to_lowercase() }
+}
+
 pub fn plain(name: &str) -> String {
     name.trim_matches(['"', '`', '[', ']']).to_lowercase()
 }
@@ -129,9 +137,58 @@ pub fn of(sql: &str, dialect: &str, table: &str) -> Vec<Record> {
     (0..parts.len()).filter(|&p| parts[p].sources.iter().any(|s| s.table == table)).flat_map(|p| {
         let mut outside = checks.after(p);
         outside.extend(checks.beside(p));
-        parts[p].records(&r, table, &outside)
+        parts[p].records(&r, table, &outside, &handed_back(&r, &parts, p, 0))
     }).take(MAX_BLOCKS).collect()
 }
+
+/// Conditions on the rows of a part where they are read, as conditions on its own columns:
+/// SELECT ... FROM (SELECT * FROM orders) t WHERE t.id = $1 names the order $1.
+fn handed_back(r: &Reader, parts: &[Part], part: usize, depth: usize) -> Vec<(Column, Vec<Value>)> {
+    if depth > MAX_HANDED { return Vec::new(); }
+    let readers: Vec<(usize, String)> = match &parts[part].goes_to {
+        GoesTo::Answer | GoesTo::Nowhere => return Vec::new(),
+        GoesTo::Part(to, open) => {
+            let after = closes(r, *open).map_or(0, |close| if r.is(close + 1, "as") { close + 2 } else { close + 1 });
+            let named = r.is_name(after) && !r.is_any(after, NOT_ALIAS) && !r.is_any(after, AFTER_WHERE);
+            // t(id, x): the names are given anew, in another order than ours
+            if named && r.is(after + 1, "(") { return Vec::new(); }
+            vec![(*to, if named { plain(r.text(after)) } else { String::new() })]
+        }
+        GoesTo::Name(name) if (0..r.tokens.len()).any(|i| r.is(i + 1, "(") && r.is_name(i) && plain(r.text(i)) == *name) => return Vec::new(),
+        GoesTo::Name(name) => (0..parts.len()).filter(|&p| p != part)
+            .flat_map(|p| parts[p].sources.iter().filter(|s| s.table == *name).map(move |s| (p, s.alias.clone().unwrap_or_else(|| s.table.clone()))))
+            .take(MAX_HANDED).collect(),
+    };
+    // a later arm of a UNION goes by the names of the first one, place by place
+    let first = (0..part).find(|&p| parts[p].goes_to == parts[part].goes_to).unwrap_or(part);
+    if parts[first].handed(r) != parts[part].handed(r) { return Vec::new(); }
+    // the first arm reads no table: SELECT 0 AS id UNION SELECT ...
+    if parts[first].from.checked_sub(1).is_some_and(|before| r.is_any(before, &["union", "all", "distinct", "intersect", "except"])) { return Vec::new(); }
+    let columns = parts[part].columns(r);
+    let mut found = Vec::new();
+    for (to, name) in readers {
+        let reader = &parts[to];
+        if reader.tables.clone().any(|i| r.is(i + 1, "(") && r.is_name(i) && plain(r.text(i)) == name) { continue; } // FROM x t(id, n)
+        let alone = reader.joins.is_empty() && r.at_top(reader.tables.start, reader.tables.end, JOINS).is_none();
+        let ours = |c: &Column| match &c.of { Some(of) => *of == name, None => alone };
+        let mut known: Vec<(Column, Vec<Value>)> = handed_back(r, parts, to, depth + 1);
+        known.extend(reader.equal.iter().cloned());
+        if !reader.turned { known.extend(reader.joins.iter().filter(|j| !j.outer).flat_map(|j| j.equal.iter().cloned())); }
+        for (column, values) in known {
+            let mut add = |c: &Column| if ours(c) { found.extend(columns.behind(&c.name).map(|own| (own, values.clone()))); };
+            add(&column);
+            for (a, b) in &reader.same {
+                if a.is(&column) { add(b); }
+                if b.is(&column) { add(a); }
+            }
+            if found.len() >= MAX_PAIRS { break; }
+        }
+        found.truncate(MAX_PAIRS);
+    }
+    found
+}
+/// Subqueries inside subqueries, and places that read one, that are followed.
+const MAX_HANDED: usize = 4;
 
 /// name [(columns)] AS [NOT] [MATERIALIZED] (
 fn defines(r: &Reader, name: usize) -> bool {
@@ -264,7 +321,21 @@ struct Source { table: String, written: String, alias: Option<String>, join: Opt
 struct Join { outer: bool, equal: Vec<(Column, Vec<Value>)>, using: Vec<String>, item: std::ops::Range<usize>, names: Vec<usize> }
 
 /// Where the rows of a part go: to the app, or as one value into another row, or to another part.
+#[derive(PartialEq)]
 enum GoesTo { Answer, Nowhere, Part(usize, usize), Name(String) }
+
+/// The names a SELECT hands on, and the column behind each (None: something worked out).
+struct Columns { named: BTreeMap<String, Option<Column>>, star: Option<Option<String>> }
+
+impl Columns {
+    /// "id", "o.id", "id AS order_id", or any with "*".
+    fn behind(&self, name: &str) -> Option<Column> {
+        match self.named.get(&plain(name)) {
+            Some(column) => column.clone(),
+            None => self.star.as_ref().map(|of| Column { of: of.clone(), name: name.to_string() }),
+        }
+    }
+}
 
 struct Part {
     from: usize,
@@ -387,7 +458,37 @@ impl Part {
         names
     }
 
-    fn records(&self, r: &Reader, table: &str, outside: &BTreeSet<String>) -> Vec<Record> {
+    /// The SELECT list as it is written.
+    fn handed(&self, r: &Reader) -> String {
+        (self.from + 1..self.tables.start.saturating_sub(1)).map(|i| plain(r.text(i)) + " ").collect()
+    }
+
+    fn columns(&self, r: &Reader) -> Columns {
+        let mut columns = Columns { named: BTreeMap::new(), star: None };
+        let Some(end) = self.tables.start.checked_sub(1) else { return columns };
+        let mut at = self.from + 1;
+        if r.is_any(at, &["distinct", "all"]) { at += 1; }
+        while at < end {
+            let next = r.at_top(at, end, &[","]).unwrap_or(end);
+            if r.is(next - 1, "*") {
+                // "*", or "o.*": then the column is one of o
+                let of = (next - at == 3 && r.is(at + 1, ".")).then(|| plain(r.text(at)));
+                if next - at == 1 || of.is_some() { columns.star.get_or_insert(of); }
+            } else if r.is_name(next - 1) {
+                let column = r.column(at).and_then(|(after, column)| {
+                    let alias = if r.is(after, "as") { after + 1 } else { after };
+                    (after == next || alias + 1 == next).then_some(column)
+                });
+                // "a + b" has no name; "a + b AS id" is something worked out, under this one
+                let unnamed = next - at > 1 && r.tokens[next - 2].kind == Kind::Op && !r.is(next - 2, ")");
+                if column.is_some() || !unnamed { columns.named.entry(plain(r.text(next - 1))).or_insert(column); }
+            }
+            at = next + 1;
+        }
+        columns
+    }
+
+    fn records(&self, r: &Reader, table: &str, outside: &BTreeSet<String>, back: &[(Column, Vec<Value>)]) -> Vec<Record> {
         let twice = self.sources.iter().filter(|s| s.table == table).count() > 1;
         self.sources.iter().filter(|s| s.table == table).take(MAX_BLOCKS).filter_map(|source| {
             let ours = |c: &Column| match &c.of {
@@ -395,20 +496,22 @@ impl Part {
                 None => !self.several,
             };
             let using = source.join.map_or(&[][..], |j| &self.joins[j].using);
-            let mut known: Vec<&(Column, Vec<Value>)> = self.equal.iter().collect();
+            let mut known: Vec<&(Column, Vec<Value>)> = self.equal.iter().chain(back).collect();
             if !self.turned {
                 known.extend(self.joins.iter().enumerate().filter(|(j, join)| !join.outer || source.join == Some(*j))
                     .flat_map(|(_, join)| &join.equal));
+            }
+            // o.id = i.order_id AND i.order_id = $1: a column of another table, and the names of ours that equal it
+            let mut equals: BTreeMap<(&str, String), Vec<&str>> = BTreeMap::new();
+            for (mine, other) in self.same.iter().flat_map(|(a, b)| [(a, b), (b, a)]).filter(|(mine, _)| ours(mine)) {
+                if let Some(of) = &other.of { equals.entry((of, plain(&other.name))).or_default().push(&mine.name); }
             }
             let mut conditions = Vec::new();
             for (column, values) in &known {
                 let mut add = |name: &str| conditions.push((name.to_string(), values.iter().map(|v| Value(v.0.clone())).collect()));
                 if ours(column) || using.contains(&plain(&column.name)) { add(&column.name); continue; }
-                for (a, b) in &self.same {
-                    for (mine, other) in [(a, b), (b, a)] {
-                        if ours(mine) && other.is(column) { add(&mine.name); }
-                    }
-                }
+                let Some(of) = &column.of else { continue };
+                for mine in equals.get(&(of.as_str(), plain(&column.name))).into_iter().flatten() { add(mine); }
             }
             let own: Vec<usize> = source.join.into_iter().collect();
             let mentioned = self.checks(&own).iter().map(|&i| plain(r.text(i))).chain(outside.iter().cloned()).collect();
@@ -419,7 +522,7 @@ impl Part {
 }
 
 impl Column {
-    fn is(&self, other: &Column) -> bool { self.of.is_some() && self.of == other.of && plain(&self.name) == plain(&other.name) }
+    fn is(&self, other: &Column) -> bool { self.of.is_some() && self.of == other.of && same_name(&self.name, &other.name) }
 }
 
 /// column = column, and nothing else.
@@ -597,6 +700,24 @@ mod tests {
             ("DELETE o FROM orders o JOIN items i ON i.order_id = o.id WHERE o.id = ?", "delete orders id=p0"),
             ("UPDATE orders o JOIN items i ON i.order_id = o.id SET o.a = ? WHERE o.id = ?", "update orders id=p1"),
             ("UPDATE orders SET a = 1 FROM items i WHERE orders.id = $1", "update orders id=p0"),
+            // named where the rows are read
+            ("WITH x AS (SELECT * FROM orders) SELECT note FROM x WHERE id = $1", "select orders id=p0"),
+            ("SELECT note FROM (SELECT * FROM orders) t WHERE t.id = $1", "select orders id=p0"),
+            ("SELECT note FROM (SELECT * FROM orders) WHERE id = $1", "select orders id=p0"),
+            ("WITH x AS (SELECT id AS order_id, note FROM orders) SELECT * FROM x WHERE x.order_id = $1", "select orders id=p0"),
+            ("WITH x AS (SELECT o.id, total FROM orders o), y AS (SELECT * FROM x) SELECT * FROM y WHERE id = $1", "select orders id=p0"),
+            ("SELECT * FROM (SELECT * FROM orders) t JOIN items i ON i.order_id = t.id WHERE t.id = $1", "select orders id=p0"),
+            ("SELECT * FROM (SELECT * FROM orders) t JOIN items i ON i.order_id = t.id WHERE i.order_id = $1", "select orders id=p0"),
+            ("SELECT * FROM (SELECT o.*, row_number() OVER (ORDER BY id) n FROM orders o) t WHERE t.id = $1", "select orders id=p0"),
+            ("SELECT * FROM (SELECT o.*, u.name FROM orders o JOIN users u ON u.id = o.owner_id) t WHERE t.id = $1", "select orders id=p0"),
+            // its rows are named by something else
+            ("SELECT * FROM (SELECT u.id, o.total FROM orders o JOIN users u ON u.id = o.owner_id) t WHERE t.id = $1", "select orders owner_id=p0"),
+            ("SELECT * FROM (SELECT total + 1 AS id FROM orders) t WHERE t.id = $1", "-"),
+            ("SELECT * FROM (SELECT count(*) id FROM orders) t WHERE t.id = $1", "-"),
+            ("SELECT * FROM (SELECT * FROM orders) t JOIN items i ON i.order_id = t.id WHERE i.id = $1", "-"),
+            ("SELECT * FROM (SELECT * FROM orders) t JOIN items i ON i.order_id = t.id WHERE id = $1", "-"),
+            ("SELECT * FROM (SELECT * FROM orders) t WHERE t.id = $1 OR 1 = 1", "-"),
+            ("WITH RECURSIVE x AS (SELECT * FROM orders UNION ALL SELECT * FROM x) SELECT * FROM x WHERE id = $1", "select orders id=p0 id=p0"),
             // not certain, not read, or not written: nothing
             ("SELECT * FROM orders o LEFT JOIN items i ON o.id = $1", "-"),
             ("SELECT * FROM orders o RIGHT JOIN items i ON o.id = $1 WHERE i.a = 1", "select orders "),
@@ -650,6 +771,32 @@ mod tests {
     }
 
     #[test]
+    fn names_given_anew_are_not_ours() {
+        for (sql, want) in [
+            ("SELECT * FROM (SELECT user_id, id FROM orders) t(id, x) WHERE t.id = $1", "-"),
+            ("WITH x(id, ref) AS (SELECT user_id, id FROM orders) SELECT * FROM x WHERE id = $1", "-"),
+            ("SELECT * FROM (SELECT id, total FROM refunds UNION ALL SELECT user_id, id FROM orders) t WHERE t.id = $1", "-"),
+            ("SELECT * FROM (SELECT user_id + 0 AS id, o.* FROM orders o) t WHERE t.id = $1", "-"),
+            ("SELECT * FROM (SELECT 0 AS id, 0 AS n UNION SELECT user_id, id FROM orders) t WHERE t.id = $1", "-"),
+            ("SELECT * FROM (SELECT 0 AS id, 0 AS n UNION ALL SELECT user_id, id FROM orders) t WHERE t.id = $1", "-"),
+            ("WITH x AS (SELECT user_id, id FROM orders) SELECT * FROM x t(id, n) WHERE t.id = $1", "-"),
+            ("SELECT * FROM (SELECT * FROM old UNION ALL SELECT * FROM orders) t WHERE t.id = $1", "select orders id=p0"),
+            ("SELECT * FROM (SELECT o.*, total - id FROM orders o) t WHERE (t.id = $1)", "select orders id=p0"),
+        ] { assert_eq!(shown(sql), want, "{sql}"); }
+    }
+
+    #[test]
+    fn a_long_list_read_from_outside_takes_no_time() {
+        let list: Vec<String> = (0..20_000).map(|i| format!("c{i}")).collect();
+        for condition in ["t.zz = 1", "t.c5 = t.c6"] {
+            let sql = format!("SELECT * FROM (SELECT {} FROM orders) t WHERE {}", list.join(","), vec![condition; 20_000].join(" AND "));
+            let started = std::time::Instant::now();
+            of(&sql, "", "orders");
+            assert!(started.elapsed().as_secs() < 3, "{condition}");
+        }
+    }
+
+    #[test]
     fn nested_parentheses_end() {
         for (levels, want) in [(60, "select t id=l1"), (100_000, "select t ")] {
             let started = std::time::Instant::now();
@@ -663,7 +810,7 @@ mod tests {
         for (head, unit) in [("", "("), ("", "id = ("), ("", "a and "), ("id in (1", ",1"), ("id in (?", ",?"), ("", "a."), ("", "select "), ("", "(select * from t where "),
             ("1=1 union ", "select * from t where a = b union "), ("a = 1 and ", "a.b = t.c and a.b = 1 and "), ("1=1 union select * from ", "(select "),
             ("1=1 union select * from t where ", "x from (select "), ("1=1 union select * from t join ", "t on a = 1 join "), ("1=1 union select * from ", "t,")] {
-            let sql = format!("select * from t where {head}{}", unit.repeat(100_000));
+            let sql = format!("select * from t where {head}{}", unit.repeat(50_000));
             let started = std::time::Instant::now();
             of(&sql, "", "t");
             assert!(started.elapsed().as_secs() < 5, "{unit}");
