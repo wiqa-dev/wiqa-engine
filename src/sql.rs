@@ -7,6 +7,7 @@
 use std::cell::OnceCell;
 
 use crate::finding::{count, find_all, is_word_char, Finding};
+use crate::forms;
 use crate::many::{Many, Next};
 
 const KEYWORDS: &[&str] = &[
@@ -346,13 +347,95 @@ fn enclosed(tokens: &[Token], start: usize, end: usize) -> bool {
         .is_some_and(|t| matches!(t.kind, Kind::Str | Kind::QIdent | Kind::Comment) && start > t.start && end < t.end)
 }
 
+/// Where a statement is not inside a string, a quoted name or a comment, with their first and last sign: whatever is not
+/// `enclosed` holds a character of one of these.
+fn open_places(tokens: &[Token], len: usize) -> Vec<(usize, usize)> {
+    let (mut places, mut from) = (Vec::new(), 0);
+    for t in tokens.iter().filter(|t| matches!(t.kind, Kind::Str | Kind::QIdent | Kind::Comment) && t.end - t.start > 2) {
+        places.push((from, t.start + 1));
+        from = t.end - 1;
+    }
+    places.push((from, len));
+    places
+}
+
+/// Which pairs of bytes stand in or near the open places: a text without them is in none, and most texts end there.
+struct Pairs(Vec<bool>);
+
+impl Pairs {
+    /// How far from an open place a text can start and still reach it, for the texts this is asked about.
+    const NEAR: usize = 256;
+
+    fn of(sql: &[u8], places: &[(usize, usize)]) -> Self {
+        let mut pairs = vec![false; 1 << 16];
+        for (from, to) in places {
+            for two in sql[from.saturating_sub(Self::NEAR)..(to + Self::NEAR).min(sql.len())].windows(2) {
+                pairs[(two[0] as usize) << 8 | two[1] as usize] = true;
+            }
+        }
+        Pairs(pairs)
+    }
+
+    fn may_hold(&self, form: &[u8]) -> bool {
+        form.len() > Self::NEAR || form.windows(2).all(|two| self.0[(two[0] as usize) << 8 | two[1] as usize])
+    }
+}
+
+/// Bytes of the statement that are looked through for the forms before all of them are looked for at once.
+const MOST_LOOKED_AT: usize = 400_000_000;
+/// The same for a statement of many strings, thousands of rows in one INSERT.
+const MOST_PLACES: usize = 200;
+
+/// What an app may have made of the users' texts (see forms.rs), in this statement in lower case. The same answer as
+/// `check` gives for `forms`, without keeping them: for a long statement they take hundreds of megabytes.
+pub fn check_rewritten(sql: &str, users: &[&str], dialect: &str) -> Option<Finding> {
+    let tokens = tokenize(sql, dialect);
+    let lists = OnceCell::new();
+    let places = open_places(&tokens, sql.len());
+    let pairs = Pairs::of(sql.as_bytes(), &places);
+    let (mut looked, mut hit) = (if places.len() > MOST_PLACES { usize::MAX } else { 0 }, None);
+    if looked == 0 { forms::each(users, false, sql.len(), |form| {
+        if hit.is_some() || looked > MOST_LOOKED_AT || !pairs.may_hold(form.as_bytes()) || !forms::attacks_sql(form) || !meaningful(form) { return; }
+        let mut done = 0; // places near each other share what is around them
+        for (from, to) in &places {
+            let start = floor(sql, from.saturating_sub(form.len()).max(done));
+            let end = ceil(sql, (to + form.len()).min(sql.len()));
+            looked += end.saturating_sub(start) + 64;
+            if start >= end { continue; }
+            if find_all(&sql[start..end], form).into_iter().map(|at| at + start)
+                .any(|at| !enclosed(&tokens, at, at + form.len()) && !benign(sql, &tokens, &lists, at, at + form.len())) {
+                hit = Some(finding(form, dialect));
+                return;
+            }
+            done = ceil(sql, (end + 1).saturating_sub(form.len()).max(done));
+        }
+    }); }
+    if hit.is_none() && looked > MOST_LOOKED_AT {
+        let made = forms::forms(users, false, sql.len());
+        return check(sql, &made.iter().map(String::as_str).collect::<Vec<_>>(), dialect);
+    }
+    hit
+}
+
+fn floor(text: &str, mut at: usize) -> usize {
+    while !text.is_char_boundary(at) { at -= 1; }
+    at
+}
+
+fn ceil(text: &str, mut at: usize) -> usize {
+    while at < text.len() && !text.is_char_boundary(at) { at += 1; }
+    at.min(text.len())
+}
+
+fn finding(user: &str, dialect: &str) -> Finding {
+    let location = format!("sql.{}", if dialect.is_empty() { "db" } else { dialect });
+    Finding::new("sql-injection", location, describe(user))
+}
+
 /// `dialect`: "mysql", "mariadb", "postgresql", "sqlite"..., or "" when nobody knows.
 pub fn check(sql: &str, users: &[&str], dialect: &str) -> Option<Finding> {
     let read = || tokenize(sql, dialect);
-    let finding = |user: &str| {
-        let location = format!("sql.{}", if dialect.is_empty() { "db" } else { dialect });
-        Some(Finding::new("sql-injection", location, describe(user)))
-    };
+    let finding = |user: &str| Some(finding(user, dialect));
     let lists = OnceCell::new();
     let users: Vec<&str> = users.iter().copied().filter(|u| !u.is_empty() && u.len() <= sql.len()).collect();
     if users.len().saturating_mul(sql.len()) > ONE_BY_ONE {
@@ -538,5 +621,44 @@ mod tests {
     fn describes_without_echoing() {
         let f = check("SELECT 1 FROM t WHERE a = '' UNION SELECT 2 --'", &["' UNION SELECT 2 --"], "").unwrap();
         assert_eq!((f.kind, f.detail, f.location.as_str()), ("sql-injection", "union", "sql.db"));
+    }
+
+    #[test]
+    fn rewritten_texts_are_judged_as_their_forms_are() {
+        let mut seed = 11u32;
+        let mut next = |n: usize| { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); (seed >> 16) as usize % n };
+        let parts = ["x", "' or ", "1=1", "'", "\"", " ", ",", "--", "/*", "*/", "(select 1)", "%27", "&#39;", "<b>", "\\", "ع", "5 or id", ";", "''", "$$", "Name", "\n"];
+        let frames = ["select * from t where a = '{}' and b = 1", "select * from t where id = {} -- {}", "insert into t values ('{}', '{}'), ('a', \"{}\")", "select [{}] from t /* {} */ limit 5"];
+        let share = if cfg!(debug_assertions) { 10 } else { 1 }; // the build without optimisation has other tests against the clock
+        let mut hits = 0;
+        for _ in 0..30_000 / share {
+            let user: String = (0..1 + next(7)).map(|_| parts[next(parts.len())]).collect();
+            let made = match next(6) {
+                0 => user.clone(), 1 => user.replace(' ', ""), 2 => user.split(',').next_back().unwrap().to_string(),
+                3 => user.replace("%27", "'"), 4 => user.replace("<b>", ""), _ => user.replace('\'', "\\'"),
+            };
+            let sql = frames[next(4)].replace("{}", &made).to_ascii_lowercase();
+            let dialect = ["mysql", "postgresql", "sqlite", "mssql"][next(4)];
+            let made = forms::forms(&[&user], false, sql.len());
+            let want = check(&sql, &made.iter().map(String::as_str).collect::<Vec<_>>(), dialect).is_some();
+            assert_eq!(check_rewritten(&sql, &[&user], dialect).is_some(), want, "{user:?} {sql:?} {dialect}");
+            hits += want as usize;
+        }
+        assert!(hits > 3_000 / share, "{hits}");
+    }
+
+    #[test]
+    fn a_long_article_in_a_statement_is_judged_at_once() {
+        let share = if cfg!(debug_assertions) { 10 } else { 1 }; // a build without optimisation is many times slower
+        let article: String = (0..5_000 / share).map(|n| format!("<p class=\"x\">tom &amp; jerry's 50% off +{n}, it is good; see <a href=\"/p/{n}\">more</a></p>\n")).collect();
+        let started = std::time::Instant::now();
+        let quoted = article.replace('\'', "''");
+        assert!(check_rewritten(&format!("insert into posts (body) values ('{quoted}')"), &[&article], "sqlite").is_none());
+        let attack = format!("{article}%27, (select 1)) --");
+        assert!(check_rewritten(&format!("insert into posts (body) values ('{quoted}', (select 1)) --')"), &[&attack], "sqlite").is_some());
+        // many strings, so many places
+        let rows = "('a', 'it''s'), ".repeat(20_000 / share);
+        assert!(check_rewritten(&format!("insert into t values {rows}('b', 1)"), &[&article], "sqlite").is_none());
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 }
