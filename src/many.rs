@@ -1,11 +1,23 @@
 //! Many values looked for in one text at once (Aho-Corasick), so a request with thousands of fields costs about
 //! what one with ten does. One value at a time would read the whole text again for each of them.
 
+use std::collections::HashSet;
+
 const NONE: u32 = u32::MAX;
 
 struct Node { byte: u8, child: u32, sibling: u32, fail: u32, value: u32, shorter: u32 }
 
-pub struct Many { nodes: Vec<Node>, lengths: Vec<usize> }
+pub struct Many<'a> {
+    nodes: Vec<Node>,
+    values: Vec<&'a [u8]>,
+    /// The next value with the same beginning, for those longer than HEAD.
+    next: Vec<u32>,
+    head: usize,
+}
+
+/// How much of a value the tree holds. The rest of a longer one is compared where its beginning stands: a tree of a whole
+/// article, in every form an app may make of it, would take gigabytes.
+const HEAD: usize = 256;
 
 /// Occurrences that are looked at in one text. An ordinary text of a million characters has far fewer; one made of the
 /// user's own values, each inside the next, would take seconds.
@@ -14,14 +26,18 @@ const MOST: usize = 8_000_000;
 /// What to do after one occurrence. `Longest`: the shorter values that end at the same place say nothing new.
 pub enum Next { All, Longest, Stop }
 
-impl Many {
+impl<'a> Many<'a> {
     /// A value given twice is reported under its first index only. Empty values are never found.
-    pub fn new(values: &[&str]) -> Self {
-        let mut many = Many { nodes: Vec::new(), lengths: values.iter().map(|v| v.len()).collect() };
+    pub fn new(values: &[&'a str]) -> Self { Self::by(values, HEAD) }
+
+    fn by(values: &[&'a str], head: usize) -> Self {
+        let mut many = Many { nodes: Vec::new(), values: values.iter().map(|v| v.as_bytes()).collect(), next: vec![NONE; values.len()], head };
+        let mut long = HashSet::new();
         many.add(0);
         for (index, value) in values.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
+            if value.len() > head && !long.insert(*value) { continue; }
             let mut at = 0;
-            for byte in value.bytes() {
+            for byte in value.bytes().take(head) {
                 at = many.child(at, byte).unwrap_or_else(|| {
                     let new = many.add(byte);
                     many.nodes[new as usize].sibling = std::mem::replace(&mut many.nodes[at as usize].child, new);
@@ -29,7 +45,11 @@ impl Many {
                 });
             }
             let node = &mut many.nodes[at as usize];
-            if node.value == NONE { node.value = index as u32; }
+            if node.value == NONE {
+                node.value = index as u32;
+            } else if value.len() > head || many.values[node.value as usize].len() > head {
+                many.next[index] = std::mem::replace(&mut node.value, index as u32);
+            }
         }
         many.link();
         many
@@ -77,7 +97,8 @@ impl Many {
         }
     }
 
-    /// Calls `found(index of the value, start)` for every occurrence, overlapping ones too, the longest first.
+    /// Calls `found(index of the value, start)` for every occurrence, overlapping ones too, the longest first (of those
+    /// longer than HEAD: by their beginnings).
     /// False when there were too many to look at: the caller then refuses, it never skips the rest in silence.
     #[must_use]
     pub fn search(&self, text: &[u8], mut found: impl FnMut(usize, usize) -> Next) -> bool {
@@ -87,14 +108,24 @@ impl Many {
             let mut ending = if self.nodes[at as usize].value != NONE { at } else { self.nodes[at as usize].shorter };
             while ending != NONE {
                 let node = &self.nodes[ending as usize];
-                let index = node.value as usize;
-                seen += 1;
-                if seen > most { return false; }
-                match found(index, i + 1 - self.lengths[index]) {
-                    Next::All => ending = node.shorter,
-                    Next::Longest => break,
-                    Next::Stop => return true,
+                let (mut one, mut longest) = (node.value, false);
+                while one != NONE {
+                    let index = one as usize;
+                    let value = self.values[index];
+                    seen += 1 + (value.len() >> 10);
+                    if seen > most { return false; }
+                    let start = i + 1 - value.len().min(self.head);
+                    if value.len() <= self.head || text[start..].starts_with(value) {
+                        match found(index, start) {
+                            Next::All => {}
+                            Next::Longest => longest = true,
+                            Next::Stop => return true,
+                        }
+                    }
+                    one = self.next[index];
                 }
+                if longest { break; }
+                ending = node.shorter;
             }
         }
         true
@@ -125,7 +156,7 @@ mod tests {
             values.dedup();
             let values: Vec<&str> = values.iter().map(String::as_str).collect();
             let mut got: Vec<(usize, usize)> = Vec::new();
-            assert!(Many::new(&values).search(text.as_bytes(), |v, at| { got.push((v, at)); Next::All }));
+            assert!(Many::by(&values, 1 + next(6) as usize).search(text.as_bytes(), |v, at| { got.push((v, at)); Next::All }));
             got.sort_unstable();
             let want: Vec<(usize, usize)> = values.iter().enumerate().flat_map(|(i, v)| find_all(&text, v).into_iter().map(move |at| (i, at))).collect();
             assert_eq!(got, want, "{text} {values:?}");
