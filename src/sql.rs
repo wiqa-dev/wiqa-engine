@@ -657,6 +657,7 @@ mod tests {
         // many strings, so many places
         let rows = "('a', 'it''s'), ".repeat(20_000);
         assert!(check_rewritten(&format!("insert into t values {rows}('b', 1)"), &[&article], "sqlite").is_none());
-        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        let most = if cfg!(debug_assertions) { 60 } else { 5 }; // a build without optimisation is many times slower
+        assert!(started.elapsed().as_secs() < most, "{:?}", started.elapsed());
     }
 }
