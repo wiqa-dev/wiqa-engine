@@ -32,25 +32,36 @@ const FUNCTIONS: &[&str] = &[
 /// letters): to be looked for in the statement or the command in lower case.
 pub fn forms(texts: &[&str], shell: bool, most: usize) -> Vec<String> {
     let mut out = Forms { most, tells: if shell { runs } else { injects }, seen: HashSet::new(), kept: Vec::new() };
+    each(texts, shell, most, |form| out.keep(form));
+    out.kept
+}
+
+/// Could be an SQL injection by itself: what `forms` keeps of what `each` makes.
+pub fn attacks_sql(form: &str) -> bool { injects(form) }
+
+/// The same forms, with those that are no attack and those that come twice, each given to `keep`.
+pub fn each(texts: &[&str], shell: bool, most: usize, mut keep: impl FnMut(&str)) {
+    let mut keep = |form: &str| {
+        let form = form.trim();
+        if !form.is_empty() && form.len() <= most { keep(form); }
+    };
     for text in texts {
         let text = text.trim();
         if !meaningful(text) && !text.contains(['\\', '$']) { continue; }
         for reading in readings(&text.to_ascii_lowercase()) {
-            out.keep(&reading);
-            tidied(&reading, most, |form| out.keep(form));
-            if !shell { escaped_for(&reading, most, |form| out.keep(form)); }
-            pieces(&reading, shell, |piece| out.keep(piece));
+            keep(&reading);
+            tidied(&reading, most, &mut keep);
+            if !shell { escaped_for(&reading, most, &mut keep); }
+            pieces(&reading, shell, &mut keep);
         }
     }
-    out.kept
 }
 
 struct Forms { most: usize, tells: fn(&str) -> bool, seen: HashSet<String>, kept: Vec<String> }
 
 impl Forms {
     fn keep(&mut self, form: &str) {
-        let form = form.trim();
-        if form.is_empty() || form.len() > self.most || !(self.tells)(form) || self.seen.contains(form) { return; }
+        if form.len() > self.most || !(self.tells)(form) || self.seen.contains(form) { return; }
         self.seen.insert(form.to_string());
         self.kept.push(form.to_string());
     }
@@ -201,7 +212,11 @@ fn all_digits(word: &str) -> bool { word.bytes().all(|b| b.is_ascii_digit()) }
 
 /// Could this text, in lower case, be an SQL injection by itself?
 fn injects(text: &str) -> bool {
-    if text.contains(['\'', '"', '`']) { return !quoted_name(text); }
+    if text.contains(['\'', '"', '`']) {
+        // "= 'open'": the end of a comparison, which does nothing without what it compares
+        let compared = text.trim_start_matches(['=', '<', '>', '!', ' ']);
+        return !quoted_name(text) && (compared.len() == text.len() || !whole_name(compared));
+    }
     if text.contains("/*") || text.contains("$$") { return true; }
     // something before them that ends, or something after them that starts
     if text.contains("--") || text.contains('#') || text.contains("||") { return text.contains(is_word_char) && !text.starts_with(['-', '#']); }
@@ -220,14 +235,19 @@ fn injects(text: &str) -> bool {
 /// A name in quotes ('new'), a part of one ('new), a possessive (the dogs'), a contraction (it's): people write them, and
 /// they do nothing by themselves.
 fn quoted_name(text: &str) -> bool {
-    let quote = |c: char| matches!(c, '\'' | '"' | '`');
     let text = text.trim_matches([',', '.', '?', '!', ':']);
     let text = text.strip_prefix('(').unwrap_or(text);
     let text = text.strip_suffix(')').unwrap_or(text);
-    if !text.chars().all(|c| is_word_char(c) || quote(c) || matches!(c, ' ' | '.' | ':' | '@') || !c.is_ascii()) { return false; }
-    let whole = text.len() > 2 && text.starts_with(quote) && text.ends_with(quote) && text[1..text.len() - 1].contains(|c| !quote(c))
-        && !text[1..text.len() - 1].contains(quote);
-    !any_of(text, OPERATORS) && (whole || !any_of(text, CLAUSES))
+    if !text.chars().all(|c| is_word_char(c) || is_quote(c) || matches!(c, ' ' | '.' | ':' | '@') || !c.is_ascii()) { return false; }
+    !any_of(text, OPERATORS) && (whole_name(text) || !any_of(text, CLAUSES))
+}
+
+fn is_quote(c: char) -> bool { matches!(c, '\'' | '"' | '`') }
+
+/// 'new': letters, digits and spaces between two quotes, with none inside.
+fn whole_name(text: &str) -> bool {
+    text.len() > 2 && text.starts_with(is_quote) && text.ends_with(is_quote)
+        && text[1..text.len() - 1].chars().all(|c| is_word_char(c) || matches!(c, ' ' | '.' | ':' | '@') || !c.is_ascii())
 }
 
 /// Could this text, in lower case, make a shell do something by itself? "2>&1", "&&" and "$home" stand in commands of the app's own.
