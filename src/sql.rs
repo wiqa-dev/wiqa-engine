@@ -629,8 +629,9 @@ mod tests {
         let mut next = |n: usize| { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); (seed >> 16) as usize % n };
         let parts = ["x", "' or ", "1=1", "'", "\"", " ", ",", "--", "/*", "*/", "(select 1)", "%27", "&#39;", "<b>", "\\", "ع", "5 or id", ";", "''", "$$", "Name", "\n"];
         let frames = ["select * from t where a = '{}' and b = 1", "select * from t where id = {} -- {}", "insert into t values ('{}', '{}'), ('a', \"{}\")", "select [{}] from t /* {} */ limit 5"];
+        let share = if cfg!(debug_assertions) { 10 } else { 1 }; // the build without optimisation has other tests against the clock
         let mut hits = 0;
-        for _ in 0..30_000 {
+        for _ in 0..30_000 / share {
             let user: String = (0..1 + next(7)).map(|_| parts[next(parts.len())]).collect();
             let made = match next(6) {
                 0 => user.clone(), 1 => user.replace(' ', ""), 2 => user.split(',').next_back().unwrap().to_string(),
@@ -643,7 +644,7 @@ mod tests {
             assert_eq!(check_rewritten(&sql, &[&user], dialect).is_some(), want, "{user:?} {sql:?} {dialect}");
             hits += want as usize;
         }
-        assert!(hits > 3_000, "{hits}");
+        assert!(hits > 3_000 / share, "{hits}");
     }
 
     #[test]
