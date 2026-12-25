@@ -28,7 +28,7 @@ pub fn meaningful(user: &str) -> bool {
     if user.len() == 1 && "*=,()<>+%&".contains(user) {
         return false;
     }
-    if user.chars().any(|c| "'\"`;()=<>|&+-*/#%,".contains(c)) {
+    if user.contains("$$") || user.chars().any(|c| "'\"`;()=<>|&+-*/#%,".contains(c)) {
         return true;
     }
     user.split(|c: char| !is_word_char(c))
@@ -39,9 +39,13 @@ pub fn meaningful(user: &str) -> bool {
 /// so a rule of another server here is a way past the check.
 pub fn tokenize(sql: &str, dialect: &str) -> Vec<Token> {
     let mysql = matches!(dialect, "mysql" | "mariadb");
+    let postgres = matches!(dialect, "postgresql" | "postgres" | "cockroachdb");
+    let mssql = dialect == "mssql";
     let hash_comments = mysql || dialect.is_empty(); // elsewhere an operator: data #>> '{a}'
     let chars: Vec<(usize, char)> = sql.char_indices().collect();
     let n = chars.len();
+    // [it's] is a name. Where the last one can end: none is looked for after that
+    let last_bracket = if mssql || dialect == "sqlite" { chars.iter().rposition(|p| p.1 == ']') } else { None };
     let at = |i: usize| if i < n { chars[i].0 } else { sql.len() };
     let ch = |i: usize| if i < n { Some(chars[i].1) } else { None };
     let mut tokens = Vec::new();
@@ -69,10 +73,13 @@ pub fn tokenize(sql: &str, dialect: &str) -> Vec<Token> {
             kind = Kind::Op;
         } else if c == '/' && ch(i + 1) == Some('*') {
             i += 2;
-            loop {
-                if i >= n { break; }
-                if chars[i].1 == '*' && ch(i + 1) == Some('/') { i += 2; break; }
-                i += 1;
+            let mut open = 1; // PostgreSQL and SQL Server: a comment inside a comment ends for itself
+            while i < n && open > 0 {
+                match (chars[i].1, ch(i + 1)) {
+                    ('*', Some('/')) => { i += 2; open -= 1; }
+                    ('/', Some('*')) if postgres || mssql => { i += 2; open += 1; }
+                    _ => i += 1,
+                }
             }
             kind = Kind::Comment;
         } else if c == '\'' || ("NnEe".contains(c) && ch(i + 1) == Some('\'')) {
@@ -107,6 +114,12 @@ pub fn tokenize(sql: &str, dialect: &str) -> Vec<Token> {
             while i < n && chars[i].1 != '`' { i += 1; }
             if i < n { i += 1; }
             kind = Kind::QIdent;
+        } else if let Some(end) = (postgres && c == '$').then(|| dollar_string(&chars, i)).flatten() {
+            i = end;
+            kind = Kind::Str;
+        } else if let Some(len) = last_bracket.filter(|&last| c == '[' && i < last).map(|_| bracket_name(&chars[i..], mssql)) {
+            i += len;
+            kind = Kind::QIdent;
         } else if let Some(len) = param_len(&chars, i) {
             i += len;
             kind = Kind::Param;
@@ -135,6 +148,29 @@ pub fn tokenize(sql: &str, dialect: &str) -> Vec<Token> {
         tokens.push(Token { kind, start: at(start), end: at(i) });
     }
     tokens
+}
+
+/// How long the name in brackets is that starts here; to the end when it is never closed. SQL Server: ]] stands for ].
+fn bracket_name(chars: &[(usize, char)], doubled: bool) -> usize {
+    let mut i = 1;
+    while i < chars.len() {
+        if chars[i].1 != ']' { i += 1; continue; }
+        if !doubled || chars.get(i + 1).is_none_or(|p| p.1 != ']') { return i + 1; }
+        i += 2;
+    }
+    chars.len()
+}
+
+/// PostgreSQL: $$it's$$ and $tag$ ... $tag$ are strings. Where the one that starts here ends; None when none does.
+fn dollar_string(chars: &[(usize, char)], i: usize) -> Option<usize> {
+    if i > 0 && is_word_char(chars[i - 1].1) { return None; } // a$b$ is a name
+    let mut j = i + 1;
+    while chars.get(j).is_some_and(|p| is_word_char(p.1) && !(j == i + 1 && p.1.is_ascii_digit())) { j += 1; }
+    if chars.get(j)?.1 != '$' { return None; }
+    let mark: Vec<char> = chars[i..=j].iter().map(|p| p.1).collect();
+    let body = j + 1;
+    let end = (body..chars.len()).find(|&k| chars[k].1 == '$' && chars[k..].len() >= mark.len() && chars[k..k + mark.len()].iter().map(|p| p.1).eq(mark.iter().copied()));
+    Some(end.map_or(chars.len(), |k| k + mark.len()))
 }
 
 /// ? | %s | %(name)s | :name | $1
@@ -398,6 +434,24 @@ mod tests {
         users.push("x') OR ('a'='a");
         assert!(check(&format!("INSERT INTO t (a) VALUES {rows}('x') OR ('a'='a')"), &users, "mysql").is_some());
         assert!(started.elapsed().as_millis() < 3000, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn dollar_strings_nested_comments_and_bracket_names_are_read_as_the_server_reads_them() {
+        let bad = |sql: &str, dialect: &str| check(sql, &["1 or 1=1"], dialect).is_some();
+        // read wrongly, the quote of "it's" opens a string that hides the user's text
+        for before in ["$$ it's $$", "$q$ it's $q$", "/* a /* b */ it's */ a", "'x', a$b$, $1"] {
+            assert!(bad(&format!("select {before} from t where id = 1 or 1=1 and n = 'z'"), "postgresql"), "{before}");
+        }
+        assert!(bad("select [it's] from t where id = 1 or 1=1 and n = 'z'", "sqlite"));
+        assert!(bad("select [a]]'s] from t where id = 1 or 1=1 and n = 'z'", "mssql"));
+        assert!(bad("select /* a /* b */ it's */ a from t where id = 1 or 1=1 and n = 'z'", "mssql"));
+        assert!(bad("select $$ it's $$ from t where id = 1 or 1=1 and n = 'z'", "cockroachdb"));
+        assert!(check("select a from t where a = $$ and owner = 7 and b = $$", &["$$"], "postgresql").is_some());
+        assert!(bad(&format!("select a from t where id = 1 or 1=1 {}", "[".repeat(300_000)), "sqlite"));
+        assert!(bad("select a[1] from t where id = 1 or 1=1 and n = 'z'", "postgresql"));
+        assert!(!bad("select $$ 1 or 1=1 $$", "postgresql"));
+        assert!(check("select a from t where n = $1", &["n"], "postgresql").is_none());
     }
 
     #[test]

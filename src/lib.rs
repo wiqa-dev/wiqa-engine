@@ -5,6 +5,7 @@
 pub mod decode;
 pub mod detect;
 pub mod finding;
+pub mod forms;
 pub mod many;
 pub mod markup;
 pub mod multipart;
@@ -29,6 +30,7 @@ pub const OP_XSS: u32 = 8;
 pub const OP_SCAN: u32 = 9;
 pub const OP_RECORD: u32 = 10;
 pub const OP_TEMPLATE: u32 = 11;
+pub const OP_FORMS: u32 = 12;
 
 fn line(f: Option<Finding>) -> String {
     f.map(|f| format!("{}\t{}\t{}", f.kind, f.location, f.detail)).unwrap_or_default()
@@ -44,6 +46,7 @@ fn line(f: Option<Finding>) -> String {
 /// 7 regex / 8 xss: [value]                    -> "1" or ""
 /// 9 scan: [values...]                         -> "index\tregex|xss" per risky value
 /// 11 template: [source, syntax, users...]     -> like sql
+/// 12 forms: [most, "sql"|"shell", texts...]   -> what an app may make of the texts, see `forms::forms`, as a JSON list
 /// 10 record: [statement, dialect, table]      -> records split by U+001E, see `record::encode`, one per line ("selected" on one line)
 pub fn dispatch(op: u32, args: &[&str]) -> String {
     let rest = |n: usize| if args.len() > n { &args[n..] } else { &[][..] };
@@ -71,8 +74,27 @@ pub fn dispatch(op: u32, args: &[&str]) -> String {
             .map(|r| record::encode(r).iter().map(|l| l.replace(['\n', '\r', '\u{1e}'], " ")).collect::<Vec<_>>().join("\n"))
             .collect::<Vec<_>>().join("\u{1e}"),
         OP_TEMPLATE if args.len() >= 2 => line(template::check(args[0], rest(2), args[1])),
+        OP_FORMS if args.len() >= 3 => json(&forms::forms(rest(2), args[1] == "shell", args[0].parse().unwrap_or(usize::MAX))),
         _ => String::new(),
     }
+}
+
+fn json(texts: &[String]) -> String {
+    if texts.is_empty() { return String::new(); }
+    let mut out = String::from("[");
+    for (i, text) in texts.iter().enumerate() {
+        out.push_str(if i > 0 { ",\"" } else { "\"" });
+        let mut from = 0;
+        for (at, byte) in text.bytes().enumerate().filter(|(_, b)| *b < 0x20 || matches!(b, b'"' | b'\\')) {
+            out.push_str(&text[from..at]);
+            out.push_str(&format!("\\u{byte:04x}"));
+            from = at + 1;
+        }
+        out.push_str(&text[from..]);
+        out.push('"');
+    }
+    out.push(']');
+    out
 }
 
 /// Input wire format: repeated (u32 little-endian byte length, UTF-8 bytes).
