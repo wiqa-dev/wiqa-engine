@@ -648,16 +648,16 @@ mod tests {
 
     #[test]
     fn a_long_article_in_a_statement_is_judged_at_once() {
-        let article: String = (0..5_000).map(|n| format!("<p class=\"x\">tom &amp; jerry's 50% off +{n}, it is good; see <a href=\"/p/{n}\">more</a></p>\n")).collect();
+        let share = if cfg!(debug_assertions) { 10 } else { 1 }; // a build without optimisation is many times slower
+        let article: String = (0..5_000 / share).map(|n| format!("<p class=\"x\">tom &amp; jerry's 50% off +{n}, it is good; see <a href=\"/p/{n}\">more</a></p>\n")).collect();
         let started = std::time::Instant::now();
         let quoted = article.replace('\'', "''");
         assert!(check_rewritten(&format!("insert into posts (body) values ('{quoted}')"), &[&article], "sqlite").is_none());
         let attack = format!("{article}%27, (select 1)) --");
         assert!(check_rewritten(&format!("insert into posts (body) values ('{quoted}', (select 1)) --')"), &[&attack], "sqlite").is_some());
         // many strings, so many places
-        let rows = "('a', 'it''s'), ".repeat(20_000);
+        let rows = "('a', 'it''s'), ".repeat(20_000 / share);
         assert!(check_rewritten(&format!("insert into t values {rows}('b', 1)"), &[&article], "sqlite").is_none());
-        let most = if cfg!(debug_assertions) { 60 } else { 5 }; // a build without optimisation is many times slower
-        assert!(started.elapsed().as_secs() < most, "{:?}", started.elapsed());
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 }
