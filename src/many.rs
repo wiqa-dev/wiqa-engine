@@ -17,7 +17,7 @@ pub struct Many<'a> {
 
 /// How much of a value the tree holds. The rest of a longer one is compared where its beginning stands: a tree of a whole
 /// article, in every form an app may make of it, would take gigabytes.
-const HEAD: usize = 256;
+const HEAD: usize = 1024;
 
 /// Occurrences that are looked at in one text. An ordinary text of a million characters has far fewer; one made of the
 /// user's own values, each inside the next, would take seconds.
