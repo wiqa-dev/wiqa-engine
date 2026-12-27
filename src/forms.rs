@@ -15,6 +15,10 @@ const MOST_DECODING: usize = 2;
 const SHORTEST_PIECE: usize = 3;
 /// Letters in the longest text that an app makes a file name, an address or a search out of.
 const LONGEST_NAME: usize = 4096;
+/// Where apps cut a text: the sizes of columns, titles and messages, in letters.
+const CUTS: &[usize] = &[10, 15, 16, 20, 25, 30, 32, 40, 50, 60, 64, 70, 80, 100, 120, 128, 140, 150, 160, 180, 191, 200, 250, 255, 256, 300, 500, 512, 1000, 1024];
+/// Texts with the look of an attack that are spelled in every way. Of a request with more, each is spelled in the last way only.
+const MOST_RESPELLED: usize = 1000;
 /// Between the app's own quotes these join a text to the statement.
 const OPERATORS: &[&str] = &[
     "or", "and", "xor", "not", "is", "in", "like", "ilike", "rlike", "regexp", "glob", "match", "between", "div", "mod", "collate",
@@ -45,13 +49,19 @@ pub fn each(texts: &[&str], shell: bool, most: usize, mut keep: impl FnMut(&str)
         let form = form.trim();
         if !form.is_empty() && form.len() <= most { keep(form); }
     };
+    let mut respellings = 0;
     for text in texts {
         let text = text.trim();
         if !meaningful(text) && !text.contains(['\\', '$']) { continue; }
         for reading in readings(&text.to_ascii_lowercase()) {
             keep(&reading);
             tidied(&reading, most, &mut keep);
-            if !shell { escaped_for(&reading, most, &mut keep); }
+            if !shell {
+                escaped_for(&reading, most, &mut keep);
+                from_the_quote(&reading, &mut keep);
+            }
+            cut(&reading, shell, &mut keep);
+            respellings += usize::from(respelled(&reading, if shell { runs } else { injects }, respellings < MOST_RESPELLED, &mut keep));
             pieces(&reading, shell, &mut keep);
         }
     }
@@ -181,6 +191,101 @@ fn escaped(text: &str, which: impl Fn(char) -> bool) -> String {
     out
 }
 
+/// Whatever the app does to the name before the quote, and wherever after the comment it cuts the text, this part stays.
+fn from_the_quote(text: &str, mut keep: impl FnMut(&str)) {
+    let bare = text.trim_start_matches(['0', '@', '+', '$']);
+    if bare.len() < text.len() && bare.starts_with(is_word_char) { keep(bare); }
+    let part = text.find(is_quote).map_or(bare, |at| &text[at..]);
+    // "a 'b'": a whole string of its own does nothing
+    let whole = part.starts_with(is_quote) && part[1..].find(&part[..1]) == Some(part.len().saturating_sub(2));
+    if !whole { keep(part); }
+    if let Some(end) = ["--", "#", "/*"].iter().filter_map(|sign| part.find(sign).map(|at| at + sign.len())).min() { keep(&part[..end]); }
+    if text.len() <= LONGEST_NAME && text.contains(is_quote) { keep(&text.chars().rev().collect::<String>()); }
+}
+
+/// The text as far as an app may keep it. Without a quote that is a piece of a statement that people may write too: "(a = 1 or".
+fn cut(text: &str, shell: bool, mut keep: impl FnMut(&str)) {
+    let mut ends = text.char_indices().map(|(at, _)| at).enumerate();
+    for most in CUTS {
+        let Some((_, end)) = ends.by_ref().find(|(letters, _)| letters == most) else { return };
+        if shell { keep(&text[..end]); } else if let Some(at) = text[..end].find(is_quote) { keep(&text[at..end]); }
+    }
+}
+
+/// The spellings that apps store and search by: an alef with a hamza as a bare one, digits and signs in ASCII, letters
+/// without their marks. Only for a text that is an attack by itself, since there are many of them. Was it one?
+fn respelled(text: &str, tells: fn(&str) -> bool, every: bool, mut keep: impl FnMut(&str)) -> bool {
+    if text.is_ascii() || text.len() > LONGEST_NAME || !tells(&in_ascii(text)) { return false; }
+    let changes: [fn(&str) -> String; 5] = [
+        in_ascii,
+        |text| text.chars().filter(|c| !is_mark(*c)).map(without_accent).collect(),
+        |text| text.replace(['\u{622}', '\u{623}', '\u{625}', '\u{671}'], "\u{627}"),
+        |text| text.replace('\u{649}', "\u{64a}"),
+        |text| text.replace('\u{629}', "\u{647}"),
+    ];
+    let mut spellings = vec![text.to_string()];
+    for change in changes {
+        for i in 0..spellings.len() {
+            let changed = change(&spellings[i]);
+            if !spellings.contains(&changed) { spellings.push(changed); }
+        }
+    }
+    // every way holds all that came before it, so the last one has all changes
+    let from = if every { 1 } else { spellings.len() - 1 };
+    for spelling in &spellings[from..] {
+        keep(spelling);
+        if let Some(at) = spelling.find(is_quote) { keep(&spelling[at..]); }
+    }
+    true
+}
+
+/// Full width signs, curly quotes, dashes, and Arabic and Persian digits as their ASCII ones.
+fn in_ascii(text: &str) -> String {
+    let one = |c: char| match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from((c as u32 - 0xfee0) as u8).to_ascii_lowercase(),
+        '\u{660}'..='\u{669}' => char::from(b'0' + (c as u32 - 0x660) as u8),
+        '\u{6f0}'..='\u{6f9}' => char::from(b'0' + (c as u32 - 0x6f0) as u8),
+        '\u{2018}' | '\u{2019}' | '\u{2bc}' | '\u{2032}' => '\'',
+        '\u{201c}' | '\u{201d}' => '"',
+        '\u{2013}' | '\u{2014}' => '-',
+        '\u{3000}' | '\u{a0}' => ' ',
+        _ => c,
+    };
+    text.chars().map(one).collect()
+}
+
+/// Accents and Arabic vowels that stand after their letter, the line that stretches a word, and signs without a width.
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{640}' | '\u{64b}'..='\u{65f}' | '\u{670}' | '\u{200b}'..='\u{200f}' | '\u{feff}')
+}
+
+fn without_accent(c: char) -> char {
+    if !matches!(c, '\u{c0}'..='\u{17f}') { return c; }
+    ACCENTED.iter().find(|(_, letters)| letters.contains(c)).map_or(c, |(bare, _)| *bare)
+}
+
+const ACCENTED: &[(char, &str)] = &[
+    ('a', "ÀÁÂÃÄÅàáâãäåĀāĂăĄą"),
+    ('c', "ÇçĆćĈĉĊċČč"),
+    ('d', "Ďď"),
+    ('e', "ÈÉÊËèéêëĒēĔĕĖėĘęĚě"),
+    ('g', "ĜĝĞğĠġĢģ"),
+    ('h', "Ĥĥ"),
+    ('i', "ÌÍÎÏìíîïĨĩĪīĬĭĮįİ"),
+    ('j', "Ĵĵ"),
+    ('k', "Ķķ"),
+    ('l', "ĹĺĻļĽľ"),
+    ('n', "ÑñŃńŅņŇň"),
+    ('o', "ÒÓÔÕÖòóôõöŌōŎŏŐő"),
+    ('r', "ŔŕŖŗŘř"),
+    ('s', "ŚśŜŝŞşŠš"),
+    ('t', "ŢţŤť"),
+    ('u', "ÙÚÛÜùúûüŨũŪūŬŭŮůŰűŲų"),
+    ('w', "Ŵŵ"),
+    ('y', "ÝýÿŶŷŸ"),
+    ('z', "ŹźŻżŽž"),
+];
+
 fn without_tags(text: &str, hole: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -271,6 +376,10 @@ mod tests {
             ("x&#39; or 1=1", "x' or 1=1"), ("x&#x27; or 1=1", "x' or 1=1"), ("x\\' or 1=1", "x' or 1=1"), ("x' or 1=1", "x\\' or 1=1"),
             ("x\\' or 1=1", "x\\'' or 1=1"), ("é' or 1=1", "É' or 1=1"), ("a\nx' or 1=1", "x' or 1=1"), ("a|sleep(5)", "sleep(5)"),
             ("1 OR 1=1", "1 or 1=1"), ("a,1 UNION SELECT 2", "1 union select 2"), ("a,(select 1)", "(select 1)"), ("a,1;drop table x", "1;drop table x"),
+            ("x' or 1=1 or 'abc'='abcdefgh", "' or 1=1 or 'abc'='"), ("a.b' or 1=1", "' or 1=1"), ("0100 or 1=1", "100 or 1=1"), ("1 or 1=1 -- abc", "1 or 1=1 --"), ("x' or 1=1 -- abc", "' or 1=1 --"),
+            (" -- 1=1 ro 'x", "x' or 1=1 --"), ("\u{623}\u{645}\u{649}' or 1=1", "\u{627}\u{645}\u{64a}' or 1=1"),
+            ("x' or '\u{623}\u{64f}\u{629}'='\u{627}\u{647}", "x' or '\u{627}\u{647}'='\u{627}\u{647}"), ("x' or \u{661}=\u{661}", "x' or 1=1"),
+            ("x\u{ff07} or \u{ff11}=1", "x' or 1=1"), ("jos\u{e9}' or '\u{e9}'='e", "jose' or 'e'='e"), ("x\u{2019} or 1=1", "x' or 1=1"),
             ("a,x','admin", "a,x','admin"), ("red x'-0-' blue", "x'-0-'"), ("a,1--", "1--"), ("a,5 or id", "5 or id"),
         ] {
             assert!(sql(text).iter().any(|f| f == form), "{text} -> {form}: {:?}", sql(text));
@@ -289,6 +398,7 @@ mod tests {
                 assert!(form.len() + 4 >= text.len() && form.contains(['\'', '"']), "{text} -> {form}");
             }
         }
+        assert!(!sql("(a = 1 or b = 2)?").contains(&"(a = 1 or".to_string()));
         assert!(!sql("price - discount").iter().any(|form| form == "price - discount" || form == "-"));
     }
 
@@ -307,7 +417,7 @@ mod tests {
     #[test]
     fn long_texts_are_read_whole_and_only_short_forms_are_given_back() {
         let text = format!("{},x' or 1=1", "a ".repeat(500_000));
-        assert_eq!(forms(&[&text], false, 100), ["x' or 1=1"]);
+        assert_eq!(forms(&[&text], false, 100), ["' or 1=1", "x' or 1=1"]);
         let spread = format!("x'{}or 1=1", " ".repeat(500_000));
         assert!(forms(&[&spread], false, 100).contains(&"x' or 1=1".to_string()));
     }
