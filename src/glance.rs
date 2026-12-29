@@ -106,7 +106,7 @@ pub fn essence(texts: &[&str]) -> String {
             };
             one(&reading);
             if reading.contains('<') { one(&forms::without_tags(&reading, "")); }
-            if !reading.is_ascii() { // a letter may be another one, or two, in the other case
+            if reading.chars().any(has_cases) { // a letter may be another one, or two, in the other case
                 one(&reading.to_lowercase());
                 one(&reading.to_uppercase());
             }
@@ -118,11 +118,27 @@ pub fn essence(texts: &[&str]) -> String {
 /// A text without what the forms add, drop or change: blanks, the signs they join words with, backslashes, letters that are
 /// not ASCII in any spelling, and a quote that is written twice.
 fn plain(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars().map(spelled).filter(|c| !dropped(*c)) {
-        if !(is_quote(c) && out.ends_with(c)) { out.push(c); }
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+    let mut take = |c: u8| if !(is_quote(c as char) && out.last() == Some(&c)) { out.push(c) };
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] < 128 {
+            if !dropped(bytes[at] as char) { take(bytes[at].to_ascii_lowercase()); }
+            at += 1;
+            continue;
+        }
+        let Some(c) = text[at..].chars().next() else { break };
+        at += c.len_utf8();
+        let c = spelled(c);
+        if !dropped(c) { take(c as u8); }
     }
-    out
+    String::from_utf8(out).unwrap_or_default() // ASCII alone: what is not is dropped
+}
+
+/// A letter beyond ASCII that is another in the other case. The Arabic ones are not, and are told apart at once.
+fn has_cases(c: char) -> bool {
+    !c.is_ascii() && !matches!(c, '\u{600}'..='\u{6ff}') && !(c.to_lowercase().eq([c]) && c.to_uppercase().eq([c]))
 }
 
 fn spelled(c: char) -> char {
@@ -160,6 +176,25 @@ mod tests {
     fn may(sql: &str, text: &str) -> bool {
         let essence = essence(&[text]);
         cores(sql).iter().any(|core| essence.contains(core.as_str()))
+    }
+
+    /// The way plain() and the other cases were read before they were made quicker.
+    #[test]
+    fn the_quick_way_reads_every_letter_as_the_plain_one() {
+        let slow = |text: &str| {
+            let mut out = String::new();
+            for c in text.chars().map(spelled).filter(|c| !dropped(*c)) {
+                if !(is_quote(c) && out.ends_with(c)) { out.push(c); }
+            }
+            out
+        };
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            let text = format!("a{c}{c}'{c}'\"b");
+            assert_eq!(plain(&text), slow(&text), "{:x}", c as u32);
+            if !has_cases(c) && !c.is_ascii() {
+                assert_eq!((c.to_lowercase().to_string(), c.to_uppercase().to_string()), (c.to_string(), c.to_string()), "{:x}", c as u32);
+            }
+        }
     }
 
     #[test]
