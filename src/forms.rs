@@ -158,7 +158,7 @@ fn tidied(text: &str, most: usize, mut keep: impl FnMut(&str)) {
         let mut letters = 0;
         let words: Vec<&str> = text.split_whitespace().take_while(|word| { letters += word.len(); letters <= most }).collect();
         if letters <= most { keep(&words.concat()); }
-        if letters + words.len() - 1 <= most {
+        if !words.is_empty() && letters + words.len() - 1 <= most {
             keep(&words.join(" "));
             if letters <= LONGEST_NAME { ["_", "-", "+", "%"].iter().for_each(|between| keep(&words.join(between))); }
         }
