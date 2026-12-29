@@ -14,20 +14,20 @@ use crate::sql::meaningful;
 const MOST_DECODING: usize = 2;
 const SHORTEST_PIECE: usize = 3;
 /// Letters in the longest text that an app makes a file name, an address or a search out of.
-const LONGEST_NAME: usize = 4096;
+pub(crate) const LONGEST_NAME: usize = 4096;
 /// Where apps cut a text: the sizes of columns, titles and messages, in letters.
 const CUTS: &[usize] = &[10, 15, 16, 20, 25, 30, 32, 40, 50, 60, 64, 70, 80, 100, 120, 128, 140, 150, 160, 180, 191, 200, 250, 255, 256, 300, 500, 512, 1000, 1024];
 /// Texts with the look of an attack that are spelled in every way. Of a request with more, each is spelled in the last way only.
 const MOST_RESPELLED: usize = 1000;
 /// Between the app's own quotes these join a text to the statement.
-const OPERATORS: &[&str] = &[
+pub(crate) const OPERATORS: &[&str] = &[
     "or", "and", "xor", "not", "is", "in", "like", "ilike", "rlike", "regexp", "glob", "match", "between", "div", "mod", "collate",
 ];
 const CLAUSES: &[&str] = &[
     "union", "select", "insert", "update", "delete", "drop", "exec", "execute", "having", "order", "group", "limit", "into", "from", "where",
 ];
 /// Functions no app writes with a name people use: they wait, read files or tell about the server.
-const FUNCTIONS: &[&str] = &[
+pub(crate) const FUNCTIONS: &[&str] = &[
     "sleep", "pg_sleep", "benchmark", "extractvalue", "updatexml", "load_file", "load_extension", "randomblob", "pg_read_file", "xp_cmdshell",
     "version", "database", "user", "current_setting", "char", "chr", "ascii", "substr", "substring",
 ];
@@ -78,7 +78,7 @@ impl Forms {
 }
 
 /// The text, and what it may have been encoded from.
-fn readings(text: &str) -> Vec<String> {
+pub(crate) fn readings(text: &str) -> Vec<String> {
     let mut all = vec![text.to_string()];
     let mut from = 0;
     for _ in 0..MOST_DECODING {
@@ -155,10 +155,10 @@ fn tidied(text: &str, most: usize, mut keep: impl FnMut(&str)) {
         for hole in ["", " "] { keep(&without_tags(text, hole)); }
     }
     if text.chars().any(char::is_whitespace) {
-        let words: Vec<&str> = text.split_whitespace().collect();
-        let letters: usize = words.iter().map(|word| word.len()).sum();
+        let mut letters = 0;
+        let words: Vec<&str> = text.split_whitespace().take_while(|word| { letters += word.len(); letters <= most }).collect();
         if letters <= most { keep(&words.concat()); }
-        if letters + words.len() - 1 <= most {
+        if !words.is_empty() && letters + words.len() - 1 <= most {
             keep(&words.join(" "));
             if letters <= LONGEST_NAME { ["_", "-", "+", "%"].iter().for_each(|between| keep(&words.join(between))); }
         }
@@ -240,8 +240,10 @@ fn respelled(text: &str, tells: fn(&str) -> bool, every: bool, mut keep: impl Fn
 }
 
 /// Full width signs, curly quotes, dashes, and Arabic and Persian digits as their ASCII ones.
-fn in_ascii(text: &str) -> String {
-    let one = |c: char| match c {
+fn in_ascii(text: &str) -> String { text.chars().map(ascii_of).collect() }
+
+pub(crate) fn ascii_of(c: char) -> char {
+    match c {
         '\u{ff01}'..='\u{ff5e}' => char::from((c as u32 - 0xfee0) as u8).to_ascii_lowercase(),
         '\u{660}'..='\u{669}' => char::from(b'0' + (c as u32 - 0x660) as u8),
         '\u{6f0}'..='\u{6f9}' => char::from(b'0' + (c as u32 - 0x6f0) as u8),
@@ -250,8 +252,7 @@ fn in_ascii(text: &str) -> String {
         '\u{2013}' | '\u{2014}' => '-',
         '\u{3000}' | '\u{a0}' => ' ',
         _ => c,
-    };
-    text.chars().map(one).collect()
+    }
 }
 
 /// Accents and Arabic vowels that stand after their letter, the line that stretches a word, and signs without a width.
@@ -259,7 +260,7 @@ fn is_mark(c: char) -> bool {
     matches!(c, '\u{300}'..='\u{36f}' | '\u{640}' | '\u{64b}'..='\u{65f}' | '\u{670}' | '\u{200b}'..='\u{200f}' | '\u{feff}')
 }
 
-fn without_accent(c: char) -> char {
+pub(crate) fn without_accent(c: char) -> char {
     if !matches!(c, '\u{c0}'..='\u{17f}') { return c; }
     ACCENTED.iter().find(|(_, letters)| letters.contains(c)).map_or(c, |(bare, _)| *bare)
 }
@@ -286,7 +287,7 @@ const ACCENTED: &[(char, &str)] = &[
     ('z', "ŹźŻżŽž"),
 ];
 
-fn without_tags(text: &str, hole: &str) -> String {
+pub(crate) fn without_tags(text: &str, hole: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find('<') {
@@ -301,11 +302,11 @@ fn without_tags(text: &str, hole: &str) -> String {
 
 /// The words and the items of a text, for an app that makes a condition or an argument out of each.
 fn pieces(text: &str, shell: bool, mut keep: impl FnMut(&str)) {
-    let blank: fn(char) -> bool = char::is_whitespace;
-    let separators: [fn(char) -> bool; 6] = [blank, |c| c == ',', |c| c == '\n', |c| c == ';', |c| c == '|', |c| c == '&'];
-    for between in &separators[..if shell { 3 } else { 6 }] {
-        if !text.contains(between) { continue; }
-        text.split(between).map(str::trim).filter(|piece| piece.len() >= SHORTEST_PIECE).for_each(&mut keep);
+    let mut keep = |piece: &str| if piece.len() >= SHORTEST_PIECE { keep(piece); };
+    if text.contains(char::is_whitespace) { text.split(char::is_whitespace).for_each(&mut keep); }
+    let separators = [',', '\n', ';', '|', '&'];
+    for between in &separators[..if shell { 2 } else { 5 }] {
+        if text.contains(*between) { text.split(*between).map(str::trim).for_each(&mut keep); }
     }
 }
 

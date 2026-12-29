@@ -334,6 +334,8 @@ fn benign(sql: &str, tokens: &[Token], lists: &OnceCell<Lists>, start: usize, en
         Kind::QIdent if start == token.start && end == token.end => end - start > 2,
         Kind::Str | Kind::QIdent | Kind::Comment => start > token.start && end < token.end,
         Kind::Number | Kind::Word => true,
+        // "order" within :order_id or %(order_id)s: the name the app gave the place of a value
+        Kind::Param => start > token.start && sql[start..end].chars().all(is_word_char),
         _ => false,
     }
 }

@@ -107,7 +107,7 @@ fn exercise_public_api(text: &str, bytes: &[u8], rng: &mut Rng) {
     let _ = upload::check(text, "text/plain", bytes);
 
     let _ = decode_args(bytes);
-    for op in 0..=12 {
+    for op in 0..=15 {
         let _ = dispatch(op, &users);
     }
 }
@@ -279,6 +279,17 @@ fn quoted_sql_values_and_plain_language_text_are_safe() {
 
 fn mixed_case(rng: &mut Rng, s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphabetic() && rng.usize(2) == 0 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect()
+}
+
+#[test]
+fn a_word_in_the_name_of_a_place_for_a_value_is_no_sql_attack() {
+    for (user, query) in [("order", "SELECT * FROM o WHERE id = :order_id"), ("from", "SELECT * FROM o WHERE d > :from AND d < :to"),
+        ("group", "SELECT * FROM o WHERE g = %(group)s")] {
+        assert!(sql::check(query, &[user], "mysql").is_none(), "{user} in {query}");
+    }
+    for (user, query) in [(":order", "SELECT * FROM o WHERE id = :order_id"), ("order_id OR 1=1", "SELECT * FROM o WHERE id = :order_id OR 1=1")] {
+        assert!(sql::check(query, &[user], "mysql").is_some(), "{user} in {query}");
+    }
 }
 
 #[test]

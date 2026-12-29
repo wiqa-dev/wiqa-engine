@@ -6,6 +6,7 @@ pub mod decode;
 pub mod detect;
 pub mod finding;
 pub mod forms;
+pub mod glance;
 pub mod many;
 pub mod markup;
 pub mod multipart;
@@ -32,6 +33,8 @@ pub const OP_RECORD: u32 = 10;
 pub const OP_TEMPLATE: u32 = 11;
 pub const OP_FORMS: u32 = 12;
 pub const OP_REWRITTEN: u32 = 13;
+pub const OP_CORES: u32 = 14;
+pub const OP_ESSENCE: u32 = 15;
 
 fn line(f: Option<Finding>) -> String {
     f.map(|f| format!("{}\t{}\t{}", f.kind, f.location, f.detail)).unwrap_or_default()
@@ -49,6 +52,8 @@ fn line(f: Option<Finding>) -> String {
 /// 11 template: [source, syntax, users...]     -> like sql
 /// 12 forms: [most, "sql"|"shell", texts...]   -> what an app may make of the texts, see `forms::forms`, as a JSON list
 /// 13 rewritten: [statement in lower case, dialect, texts...] -> like sql, for what an app may make of the texts
+/// 14 cores: [statement in lower case]         -> a JSON list: when none is in the essence of the texts, 13 finds nothing (see `glance`)
+/// 15 essence: [texts...]
 /// 10 record: [statement, dialect, table]      -> records split by U+001E, see `record::encode`, one per line ("selected" on one line)
 pub fn dispatch(op: u32, args: &[&str]) -> String {
     let rest = |n: usize| if args.len() > n { &args[n..] } else { &[][..] };
@@ -78,6 +83,8 @@ pub fn dispatch(op: u32, args: &[&str]) -> String {
         OP_TEMPLATE if args.len() >= 2 => line(template::check(args[0], rest(2), args[1])),
         OP_FORMS if args.len() >= 3 => json(&forms::forms(rest(2), args[1] == "shell", args[0].parse().unwrap_or(usize::MAX))),
         OP_REWRITTEN if args.len() >= 2 => line(sql::check_rewritten(args[0], rest(2), args[1])),
+        OP_CORES if !args.is_empty() => json(&glance::cores(args[0])),
+        OP_ESSENCE => glance::essence(args),
         _ => String::new(),
     }
 }
