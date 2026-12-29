@@ -55,5 +55,14 @@ pub fn overlapping<T: PartialEq>(hay: &[T], needle: &[T]) -> Vec<usize> {
 }
 
 pub fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    // the Arabic letters first: asking Unicode about each took most of the time of a long Arabic text
+    matches!(c, '\u{621}'..='\u{64a}') || c.is_alphanumeric() || c == '_'
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_letters_that_are_not_looked_up_are_letters() {
+        assert!(('\u{621}'..='\u{64a}').all(char::is_alphanumeric));
+    }
 }

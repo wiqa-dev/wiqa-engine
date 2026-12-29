@@ -155,8 +155,8 @@ fn tidied(text: &str, most: usize, mut keep: impl FnMut(&str)) {
         for hole in ["", " "] { keep(&without_tags(text, hole)); }
     }
     if text.chars().any(char::is_whitespace) {
-        let words: Vec<&str> = text.split_whitespace().collect();
-        let letters: usize = words.iter().map(|word| word.len()).sum();
+        let mut letters = 0;
+        let words: Vec<&str> = text.split_whitespace().take_while(|word| { letters += word.len(); letters <= most }).collect();
         if letters <= most { keep(&words.concat()); }
         if letters + words.len() - 1 <= most {
             keep(&words.join(" "));
@@ -301,11 +301,11 @@ fn without_tags(text: &str, hole: &str) -> String {
 
 /// The words and the items of a text, for an app that makes a condition or an argument out of each.
 fn pieces(text: &str, shell: bool, mut keep: impl FnMut(&str)) {
-    let blank: fn(char) -> bool = char::is_whitespace;
-    let separators: [fn(char) -> bool; 6] = [blank, |c| c == ',', |c| c == '\n', |c| c == ';', |c| c == '|', |c| c == '&'];
-    for between in &separators[..if shell { 3 } else { 6 }] {
-        if !text.contains(between) { continue; }
-        text.split(between).map(str::trim).filter(|piece| piece.len() >= SHORTEST_PIECE).for_each(&mut keep);
+    let mut keep = |piece: &str| if piece.len() >= SHORTEST_PIECE { keep(piece); };
+    if text.contains(char::is_whitespace) { text.split(char::is_whitespace).for_each(&mut keep); }
+    let separators = [',', '\n', ';', '|', '&'];
+    for between in &separators[..if shell { 2 } else { 5 }] {
+        if text.contains(*between) { text.split(*between).map(str::trim).for_each(&mut keep); }
     }
 }
 
